@@ -1,0 +1,51 @@
+---
+import Header from '../components/Header.astro';
+import SubHeader from '../components/SubHeader.astro';
+import Footer from '../components/Footer.astro';
+import '../styles/global.css';
+
+const pageTitle = 'Page Not Found | Ask Framework';
+const description = 'The requested Ask Framework documentation page could not be found.';
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={description} />
+    <meta name="robots" content="noindex" />
+    <meta name="theme-color" content="#111110" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <Header />
+    <SubHeader />
+
+    <main
+      style="max-width: 680px; margin: 96px auto 120px; padding: 0 24px; text-align: left;"
+    >
+      <p class="docs-eyebrow">Error 404</p>
+      <h1 class="docs-title" style="margin-bottom: 16px;">Page not found</h1>
+      <p style="font-size: 16px; line-height: 1.7; color: var(--text-secondary); margin-bottom: 32px;">
+        The documentation page you are looking for does not exist or may have moved.
+      </p>
+      <a href="/docs/installation" class="btn-dark" style="display: inline-flex; text-decoration: none;">
+        Return to documentation
+      </a>
+    </main>
+
+    <Footer />
+  </body>
+</html>

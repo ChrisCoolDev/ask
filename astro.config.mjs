@@ -67,7 +67,7 @@ const askMonochromeTheme = {
 };
 
 export default defineConfig({
-  site: process.env.SITE_URL || 'https://ask-framework.dev',
+  site: process.env.SITE_URL || process.env.CF_PAGES_URL || 'https://ask-framework.dev',
   integrations: [mdx()],
   markdown: {
     shikiConfig: {
