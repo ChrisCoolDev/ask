@@ -1,0 +1,59 @@
+---
+import type { MarkdownHeading } from "astro";
+
+interface Props {
+  headings: MarkdownHeading[];
+  rawMarkdown: string;
+}
+
+const { headings, rawMarkdown } = Astro.props;
+const visibleHeadings = headings.filter((h) => h.depth === 2 || h.depth === 3);
+---
+
+<aside class="docs-toc" aria-label="On this page">
+  <button type="button" class="copy-markdown-btn" id="copy-markdown-btn">
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+    >
+      <rect
+        x="5"
+        y="5"
+        width="8.5"
+        height="8.5"
+        stroke="currentColor"
+        stroke-width="1.2"
+      />
+      <path d="M11 5V2.5H2.5V11H5" stroke="currentColor" stroke-width="1.2" />
+    </svg>
+    <span id="copy-markdown-label">Copy as markdown</span>
+  </button>
+
+  <script
+    type="text/plain"
+    id="raw-page-markdown"
+    set:html={rawMarkdown}
+  ></script>
+
+  {visibleHeadings.length > 0 && (
+    <nav aria-label="Table of contents">
+      <p class="toc-heading">On this page</p>
+      <ul class="toc-list">
+        {visibleHeadings.map((heading) => (
+          <li>
+            <a
+              href={`#${heading.slug}`}
+              class={`toc-link ${heading.depth === 3 ? "toc-link--h3" : ""}`}
+              data-toc-slug={heading.slug}
+            >
+              {heading.text}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </nav>
+  )}
+</aside>

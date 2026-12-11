@@ -1,0 +1,228 @@
+---
+title: Middleware
+section: The Basics
+description: Build, order, scope, and test composable onion-style HTTP middleware pipelines in Ask for authentication, logging, CORS, rate limiting, and request transformation.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Middleware provides a clean, composable mechanism for inspecting, transforming, or short-circuiting HTTP requests entering your application, as well as decorating or logging outgoing responses. Ask ships with production-ready middlewares for CORS, monotonic request logging, security headers, STM sliding-window rate limiting, gzip compression, Bearer token auth, HS256 JWT auth, and scoped exception rendering.
+
+In Ask, a middleware is not a special class hierarchy or interface. It is simply a higher-order function that wraps a downstream `Handler env` and returns a new `Handler env`:
+
+```haskell
+type Handler env    = Request -> AskM env Response
+type Middleware env = Handler env -> Handler env
+type AppMiddleware  = Middleware Container
+```
+
+Because middlewares are plain Haskell functions, they compose naturally, take arbitrary configuration arguments as ordinary parameters, and are trivial to unit test without spinning up a server.
+
+## How the Onion Pipeline Executes
+
+Ask composes a list of middlewares using `applyMiddlewares`:
+
+```haskell
+applyMiddlewares :: [Middleware env] -> Handler env -> Handler env
+applyMiddlewares middlewares baseHandler = foldr ($) baseHandler middlewares
+```
+
+With `foldr ($)`, the **first** middleware in the list is **outermost**:
+
+1. On the incoming request path, middleware 1 executes first, then middleware 2, then middleware 3, then route-group middlewares, and finally the matched controller handler.
+2. On the outgoing response path, control unwinds in reverse order: route-group middlewares run first on the returned `Response`, then middleware 3, then middleware 2, and finally middleware 1 returns the final `Response` to WAI.
+
+Understanding this onion execution order is essential when deciding where to place CORS, logging, security headers, rate limiting, compression, and authentication.
+
+## Writing Custom Middleware
+
+Every middleware receives two arguments: `next` (the downstream handler) and `req` (the incoming `Request`). Code before `next req` executes before your controller; code after `next req` executes after your controller returns a `Response`.
+
+### Enriching Requests and Decorating Responses
+
+A common pattern is reading or generating an `X-Request-Id` header, storing it inside `RequestAttributes` so controllers and services can read it, and echoing it back on the outgoing HTTP response:
+
+```haskell
+module MyApi.Middleware.RequestId
+  ( RequestId (..)
+  , requestIdMiddleware
+  ) where
+
+import Ask
+import Data.Maybe (fromMaybe)
+import Data.Text (Text)
+import Data.Text.Encoding qualified as TE
+import GHC.Clock (getMonotonicTimeNSec)
+
+newtype RequestId = RequestId { unRequestId :: Text }
+  deriving stock (Eq, Show)
+
+requestIdMiddleware :: AppMiddleware
+requestIdMiddleware next req = do
+  rid <- case header "X-Request-Id" req of
+    Just existing | not (T.null (T.strip existing)) -> pure (T.strip existing)
+    _ -> do
+      ns <- liftIO getMonotonicTimeNSec
+      pure ("req-" <> T.pack (show ns))
+  let req' = withAttribute (RequestId rid) req
+  res <- next req'
+  pure (withHeader "X-Request-Id" (TE.encodeUtf8 rid) res)
+```
+
+### Short-Circuiting Requests
+
+A middleware never has to call `next req`. If a precondition fails (such as an invalid API key, an unsupported `Accept` header, or an active maintenance flag), the middleware can immediately call `abort*` or return a `Response`:
+
+```haskell
+requireApiKey :: Text -> AppMiddleware
+requireApiKey expectedKey next req =
+  case header "X-Api-Key" req of
+    Just provided | provided == expectedKey -> next req
+    _ -> abortUnauthorized "Missing or invalid X-Api-Key header"
+```
+
+### Resolving Services Inside Middleware
+
+Because `AppMiddleware` runs in `App` (`AskM Container`), any middleware can resolve services from the IoC container on demand using `resolve @MyService` or `logInfoFields`:
+
+```haskell
+tenantMiddleware :: AppMiddleware
+tenantMiddleware next req = do
+  tenantSlug <- case header "X-Tenant-Slug" req of
+    Just slug -> pure (T.strip slug)
+    Nothing   -> abortBadRequest "X-Tenant-Slug header is required"
+  tenantSvc <- resolve @TenantService
+  mTenant   <- liftIO (tenantSvc.findBySlug tenantSlug)
+  tenant    <- orAbortNotFound "Unknown tenant" mTenant
+  next (withAttribute tenant req)
+```
+
+### Observing or Transforming Exceptions Safely
+
+If a middleware must run cleanup logic, record failure metrics, or attach headers even when a downstream handler throws an `HttpError` or `SomeException`, use `withRunInIO` and `try @SomeException`, and **always rethrow `SomeAsyncException`**:
+
+```haskell
+import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO, try)
+
+metricsMiddleware :: MetricsHandle -> AppMiddleware
+metricsMiddleware metrics next req = do
+  resOrEx <- withRunInIO $ \runInIO ->
+    try @SomeException (runInIO (next req))
+  case resOrEx of
+    Right res -> do
+      liftIO (metrics.recordStatus req.path res.status)
+      pure res
+    Left ex -> case fromException @SomeAsyncException ex of
+      Just _ -> liftIO (throwIO ex)
+      Nothing -> do
+        let code = maybe 500 (.status) (fromException @HttpError ex)
+        liftIO (metrics.recordStatus req.path code)
+        liftIO (throwIO ex)
+```
+
+## Registering Global Middleware
+
+Every `AskApp` starts with `defaultMiddlewares`:
+
+```haskell
+defaultMiddlewares :: Has Logger env => [Middleware env]
+defaultMiddlewares =
+  [ corsMiddleware defaultCorsConfig
+  , requestLoggerMiddleware
+  ]
+```
+
+You have two ways to configure global middlewares inside `configureApp` in `App.hs`:
+
+- **`addMiddleware mw`**: Appends `mw` to the end of the current global middleware list (inside `corsMiddleware` and `requestLoggerMiddleware`).
+- **`useMiddlewares [mw1, mw2, ...]`**: Replaces the entire global middleware list so you control the exact order and configuration of every layer.
+
+### Recommended Production Ordering
+
+```haskell
+app :: AskApp
+app = configureApp $ do
+  useMiddlewares
+    [ corsMiddleware prodCorsConfig
+    , securityHeadersMiddleware prodSecurityConfig
+    , requestIdMiddleware
+    , requestLoggerMiddleware
+    , compressionMiddleware defaultCompressionConfig
+    ]
+  register appProviders
+  useRoutes apiRoutes
+```
+
+Why does this exact order work so well?
+
+1. **`corsMiddleware` outermost**: Browser `OPTIONS` preflight requests return `204 No Content` immediately without hitting loggers, rate limiters, or auth checks, and every inner `401`, `404`, `422`, `429`, or `500` error still receives `Access-Control-Allow-Origin` headers.
+2. **`securityHeadersMiddleware` near the outside**: Ensures hardening headers (`X-Content-Type-Options`, `Strict-Transport-Security`, etc.) are applied to every response without clobbering headers already set by specific controllers.
+3. **`requestIdMiddleware` before `requestLoggerMiddleware`**: Guarantees every incoming request already carries a `RequestId` attribute before logging and downstream handlers run.
+4. **`requestLoggerMiddleware` outside compression and routes**: Captures accurate status codes and total handler duration, including `404` and `405` router responses.
+5. **`compressionMiddleware` innermost of the global stack**: Compresses buffered responses returned by route handlers before outer layers add transport headers.
+
+## Route-Scoped Middleware
+
+Not every middleware should run on every route. Authentication, role checks, and strict login rate limiters belong only on specific route groups. Ask provides two route-level combinators in `Ask.Http.Router`:
+
+### Group-Wide Middleware (`useMiddleware`)
+
+Calling `useMiddleware mw` inside a `group` applies `mw` to all routes declared after it inside that group (and any nested child groups), without leaking to sibling groups:
+
+```haskell
+apiRoutes :: JwtConfig -> AppMiddleware -> AppRoutes
+apiRoutes jwtCfg apiLimiter =
+  group "/api/v1" $ do
+    -- Public endpoints (no JWT required)
+    get  "/health" HealthController.index
+    post "/auth/login" AuthController.login
+
+    -- Authenticated user endpoints
+    group "" $ do
+      useMiddleware apiLimiter
+      useMiddleware (jwtAuthMiddleware jwtCfg)
+      apiResource "/books" BookController.resource
+
+      -- Nested admin-only routes inherit apiLimiter + jwtAuthMiddleware + requireAdmin
+      group "/admin" $ do
+        useMiddleware requireAdminMiddleware
+        get "/audit-logs" AuditController.index
+```
+
+### Inline Scoped Middleware (`withMiddlewares`)
+
+When you want to wrap one or two endpoints without introducing a URL prefix, use `withMiddlewares`:
+
+```haskell
+withMiddlewares [strictLoginLimiter] $ do
+  post "/auth/login" AuthController.login
+  post "/auth/forgot-password" AuthController.forgotPassword
+```
+
+Because Ask applies route-scoped middlewares once when compiling the Segment Trie (`buildRouter`), there is zero runtime lookup cost to determine which middlewares belong to a route.
+
+## Unit Testing Middleware in Isolation
+
+Because a middleware is just `(Request -> App Response) -> (Request -> App Response)`, you can unit test custom middlewares directly with `emptyRequest` and `runAskM` without booting Warp:
+
+```haskell
+it "echoes a supplied X-Request-Id header" $ do
+  let req = (emptyRequest GET "/ping") { headers = [("X-Request-Id", "trace-123")] }
+      handler = requestIdMiddleware (\r -> do
+        RequestId rid <- requireAttribute @RequestId r
+        text 200 rid)
+  res <- runAskM emptyContainer (handler req)
+  res.status `shouldBe` 200
+  lookup "X-Request-Id" res.headers `shouldBe` Just "trace-123"
+```
+
+## Built-In Middleware Catalog
+
+- **`corsMiddleware`** (`Ask.Http.Middleware`): Preflight handling, origin matching, `Vary: Origin`, credentials, exposed headers, and error-safe CORS headers. See [Security Headers & CORS](/docs/security-headers).
+- **`requestLoggerMiddleware`** (`Ask.Http.Middleware`): Structured request logging with monotonic millisecond timing. See [Logging](/docs/logging).
+- **`exceptionHandlerMiddleware`** (`Ask.Http.Middleware`): Scoped synchronous exception conversion. See [Error Handling](/docs/errors).
+- **`bearerAuthMiddleware`** & **`jwtAuthMiddleware`** (`Ask.Http.Middleware`, `Ask.Http.Jwt`): Bearer token and HS256 JWT authentication. See [Authentication & JWT](/docs/authentication).
+- **`securityHeadersMiddleware`** (`Ask.Http.Security`): Security response headers. See [Security Headers & CORS](/docs/security-headers).
+- **`newRateLimitMiddleware`** (`Ask.Http.Security`): STM sliding-window rate limiter with `X-RateLimit-*` and `Retry-After` headers. See [Rate Limiting](/docs/rate-limiting).
+- **`compressionMiddleware`** (`Ask.Http.Security`): Gzip response compression. See [Compression](/docs/compression).

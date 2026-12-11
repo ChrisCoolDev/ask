@@ -1,0 +1,236 @@
+---
+title: Responses
+section: The Basics
+description: Construct JSON, plain text, HTML, empty, zero-copy file, byte-range, chunked streaming, and Server-Sent Events HTTP responses in Ask.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Every HTTP route handler in Ask returns `AskM env Response` (`App Response` in standard controllers). Rather than splitting buffered responses, streaming responses, and file downloads into incompatible types, `Ask.Http.Response` unifies all response styles into a single immutable `Response` record:
+
+```haskell
+data ResponseStreamBody
+  = StreamChunks !((BS.ByteString -> IO ()) -> IO () -> IO ())
+  | StreamFile !FilePath !(Maybe Wai.FilePart)
+  | StreamBuilder !BSB.Builder
+
+data Response = Response
+  { status     :: !Int
+  , headers    :: ![(CI BS.ByteString, BS.ByteString)]
+  , body       :: BSL.ByteString
+  , streamBody :: !(Maybe ResponseStreamBody)
+  }
+```
+
+This unified representation allows middlewares such as `corsMiddleware`, `securityHeadersMiddleware`, `requestLoggerMiddleware`, and `compressionMiddleware` to inspect status codes and attach headers consistently regardless of whether the handler returned a JSON object, a 204 status, a PDF via `sendfile(2)`, or a live SSE stream.
+
+## Returning JSON Responses
+
+JSON is the primary output format of most Ask APIs. Three monadic helpers cover the standard HTTP success statuses and automatically set `Content-Type: application/json; charset=utf-8`:
+
+- `ok :: ToJSON a => a -> AskM env Response`: Returns `200 OK` with JSON body.
+- `created :: ToJSON a => a -> AskM env Response`: Returns `201 Created` with JSON body.
+- `json :: ToJSON a => Int -> a -> AskM env Response`: Returns any custom status code (for example `202 Accepted` or `207 Multi-Status`) with JSON body.
+
+```haskell
+store :: AppHandler
+store req = do
+  payload <- validatedJsonBody validateCreateBook req
+  svc     <- resolve @BookService
+  book    <- liftIO (svc.createBook payload)
+  res     <- created book
+  let location = "/api/v1/books/" <> BS8.pack (show book.id)
+  pure (withHeader "Location" location res)
+```
+
+For ad-hoc JSON envelopes without defining a dedicated record, use Aeson's `object` and `(.=)`:
+
+```haskell
+statusCheck :: AppHandler
+statusCheck _req =
+  ok (object ["status" .= ("healthy" :: Text), "version" .= askVersion])
+```
+
+### Zero-Copy JSON Streaming with `StreamBuilder`
+
+When you call `ok`, `created`, `json`, or `jsonResponse`, Ask encodes your value using `Aeson.fromEncoding (Aeson.toEncoding payload)` and attaches `Just (StreamBuilder enc)` to `res.streamBody`. When `toWaiResponse` hands the response to Warp, WAI uses `Wai.responseBuilder`, streaming UTF-8 JSON bytes straight into Warp's socket write buffer without materializing an intermediate lazy `ByteString`.
+
+At the same time, `res.body` lazily references `BSB.toLazyByteString enc`. Because Haskell evaluates `res.body` only when inspected, middlewares like `compressionMiddleware` or Hspec tests asserting on `res.body` still work seamlessly without re-encoding. To unlock maximum throughput on every domain record, always implement `toEncoding`:
+
+```haskell
+instance ToJSON Book where
+  toEncoding = genericToEncoding defaultOptions
+```
+
+This skips building an intermediate `Aeson.Value` AST completely during JSON serialization.
+
+## Plain Text, HTML, and Empty Responses
+
+### Plain Text (`text`)
+
+Use `text :: Int -> Text -> AskM env Response` for plain-text health probes, `robots.txt`, Prometheus metrics text exposition, or webhook challenge responses. It encodes UTF-8 directly via `TE.encodeUtf8Builder` with `Content-Type: text/plain; charset=utf-8`:
+
+```haskell
+ping :: AppHandler
+ping _req = text 200 "pong"
+```
+
+### HTML and Custom Content Types
+
+To serve HTML (such as a documentation page, email verification landing page, or `swaggerUiHandler`), pair `text` (or `textResponse`) with `withContentType`:
+
+```haskell
+landingPage :: AppHandler
+landingPage _req = do
+  res <- text 200 "<!doctype html><html><body><h1>Ask API</h1></body></html>"
+  pure (withContentType "text/html; charset=utf-8" res)
+```
+
+### Empty `204 No Content` (`noContent`)
+
+For `DELETE` endpoints or state-transition commands that return no payload, use `noContent :: AskM env Response`, which returns HTTP `204` with an empty body and no `Content-Type` header:
+
+```haskell
+destroy :: AppHandler
+destroy req = do
+  bookId  <- requireParam @Int64 "id" req
+  svc     <- resolve @BookService
+  deleted <- liftIO (svc.deleteBook bookId)
+  if deleted
+    then noContent
+    else abortNotFound "Book not found"
+```
+
+### Redirects (`301`, `302`, `303`, `307`)
+
+Because `emptyResponse` constructs an empty response with any HTTP status code, redirects are simply `emptyResponse` combined with `withHeader "Location"`:
+
+```haskell
+redirectToDocs :: AppHandler
+redirectToDocs _req =
+  pure (withHeader "Location" "/docs" (emptyResponse 302))
+```
+
+## Modifying Status Codes and Headers
+
+`Ask.Http.Response` provides three pure, composable modifiers:
+
+```haskell
+withHeader      :: CI BS.ByteString -> BS.ByteString -> Response -> Response
+withStatus      :: Int -> Response -> Response
+withContentType :: BS.ByteString -> Response -> Response
+```
+
+`withHeader` removes any existing header with the same case-insensitive name before prepending the new header. This prevents subtle HTTP bugs such as accidentally emitting two `Content-Type` or two `Cache-Control` headers when a middleware or handler overrides a default.
+
+```haskell
+catalogIndex :: AppHandler
+catalogIndex _req = do
+  svc   <- resolve @CatalogService
+  items <- liftIO svc.listPublicItems
+  res   <- ok items
+  pure
+    ( withHeader "Cache-Control" "public, max-age=120, stale-while-revalidate=30"
+        . withHeader "X-Total-Count" (BS8.pack (show (length items)))
+        $ res
+    )
+```
+
+### Setting Multiple Headers of the Same Name (such as `Set-Cookie`)
+
+Because `withHeader` replaces prior headers with the same name, if you need to send multiple `Set-Cookie` headers on a single response, prepend them directly to `res.headers`:
+
+```haskell
+let resWithCookies =
+      res
+        { headers =
+            [ ("Set-Cookie", "session_id=abc; HttpOnly; Secure; SameSite=Lax; Path=/")
+            , ("Set-Cookie", "theme=light; Secure; SameSite=Lax; Path=/")
+            ] <> res.headers
+        }
+```
+
+## Pure Response Constructors
+
+When implementing middlewares, custom `ExceptionHandler`s, or pure helper functions outside `AskM`, use the pure constructors directly:
+
+- `emptyResponse :: Int -> Response`: Empty body with custom status code (`304`, `302`, `202`, etc.).
+- `noContentResponse :: Response`: Pure equivalent of `noContent` (`204`).
+- `jsonResponse :: ToJSON a => Int -> a -> Response`: Builder-backed JSON response.
+- `textResponse :: Int -> Text -> Response`: Builder-backed UTF-8 plain text response.
+- `fileResponse :: Int -> BS.ByteString -> FilePath -> Response`: Zero-copy file response with custom status and `Content-Type`.
+- `fileRangeResponse :: Int -> BS.ByteString -> FilePath -> Wai.FilePart -> Response`: Zero-copy partial file transfer (`206 Partial Content`).
+- `streamResponse :: Int -> BS.ByteString -> ((BS.ByteString -> IO ()) -> IO () -> IO ()) -> Response`: Chunked transfer-encoded streaming response.
+- `sseResponse :: ((Text -> IO ()) -> IO () -> IO ()) -> Response`: Server-Sent Events streaming response.
+
+## Zero-Copy File Downloads and Byte Ranges
+
+### Whole-File Downloads (`sendFile` and `fileResponse`)
+
+`sendFile :: BS.ByteString -> FilePath -> AskM env Response` serves a file at status `200` using `StreamFile path Nothing`, which `toWaiResponse` translates into `Wai.responseFile`. On Linux and macOS, Warp delegates the transfer directly to the OS kernel via `sendfile(2)`, serving multi-gigabyte artifacts with near-zero Haskell heap usage:
+
+```haskell
+downloadInvoice :: AppHandler
+downloadInvoice req = do
+  invoiceId <- requireParam @Int64 "id" req
+  let safePath = "/srv/invoices/invoice-" <> show invoiceId <> ".pdf"
+  res <- sendFile "application/pdf" safePath
+  pure
+    ( withHeader
+        "Content-Disposition"
+        ("attachment; filename=\"invoice-" <> BS8.pack (show invoiceId) <> ".pdf\"")
+        res
+    )
+```
+
+<Callout variant="warning">
+  Never interpolate raw user-supplied path strings directly into `sendFile`. Always validate or map IDs (such as `Int64` or `UUID`) to controlled paths, or canonicalize and verify that the target path stays strictly inside your intended storage directory to prevent path traversal attacks.
+</Callout>
+
+### Partial Content and Media Seeking (`fileRangeResponse`)
+
+When serving video, audio, or resumable binary downloads, parse the `Range` header and pass a `Wai.FilePart` to `fileRangeResponse`:
+
+```haskell
+let part = Wai.FilePart {filePartOffset = start, filePartByteCount = len, filePartFileSize = totalSize}
+    res  =
+      withHeader "Accept-Ranges" "bytes"
+        . withHeader "Content-Range" rangeHeader
+        $ fileRangeResponse 206 "video/mp4" filePath part
+pure res
+```
+
+## Chunked Streaming (`stream`) and Server-Sent Events (`sse`)
+
+### Constant-Memory Data Exports (`stream`)
+
+Use `stream :: Int -> BS.ByteString -> ((BS.ByteString -> IO ()) -> IO () -> IO ()) -> AskM env Response` to emit large CSV reports, NDJSON exports, or proxied data chunk by chunk without buffering the full output in memory:
+
+```haskell
+exportBooksCsv :: AppHandler
+exportBooksCsv _req = do
+  svc   <- resolve @BookService
+  books <- liftIO svc.listBooks
+  res   <- stream 200 "text/csv; charset=utf-8" $ \sendChunk flush -> do
+    sendChunk "id,title,published\n"
+    forM_ books $ \b ->
+      sendChunk (TE.encodeUtf8 (T.pack (show b.id) <> "," <> b.title <> "," <> T.pack (show b.published) <> "\n"))
+    flush
+  pure (withHeader "Content-Disposition" "attachment; filename=\"books.csv\"" res)
+```
+
+### Real-Time Push Feeds (`sse`)
+
+`sse :: ((Text -> IO ()) -> IO () -> IO ()) -> AskM env Response` automatically sets status `200`, `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache`, and `Connection: keep-alive`:
+
+```haskell
+notifications :: AppHandler
+notifications _req = sse $ \sendText flush -> do
+  sendText "event: connected\ndata: {\"ok\":true}\n\n"
+  flush
+```
+
+<Callout variant="tip">
+  For full details on constant-memory request body streaming, `saveBodyToFile`, resumable range downloads, and SSE heartbeats behind reverse proxies, continue to [Streaming & Files](/docs/streaming).
+</Callout>

@@ -1,0 +1,109 @@
+---
+title: Agentic Development
+section: Getting Started
+description: Build Ask APIs effectively with AI coding agents using Ask's predictable conventions, CLI scaffolding, auto-wiring markers, and fast in-memory verification loops.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Modern backend engineering increasingly pairs human developers with AI coding agents such as Claude Code, Cursor, Antigravity, Windsurf, and GitHub Copilot. In many Haskell codebases, AI agents struggle because every repository invents its own bespoke directory layout, custom monad transformer stack, obscure type-level combinators, and manual `.cabal` module lists.
+
+Ask was designed from the start to eliminate that guesswork. Its opinionated Laravel-inspired conventions, straightforward `GHC2021` + Handle architecture, Artisan-style CLI generators, and instant in-memory test harnesses make Ask an unusually productive target for agentic development.
+
+## Why Ask Works Well with AI Coding Agents
+
+### Predictable File Placement and Naming
+
+When you ask an AI agent to add an `Invoice` resource, a `PaymentService`, or a new migration to an Ask project, there is zero ambiguity about where files belong or how modules are named:
+
+- Domain types, input DTOs, `FromSqlRow`, and validators always live in `src/<Namespace>/Domain/<Entity>.hs`.
+- Persistence Handles (`mkSql*Repository` and `mkInMemory*Repository`) always live in `src/<Namespace>/Repositories/<Entity>Repository.hs`.
+- Business logic and `ContainerBuilder` registrars always live in `src/<Namespace>/Services/<Entity>Service.hs`.
+- HTTP handlers and `AppResource` records always live in `src/<Namespace>/Controllers/<Entity>Controller.hs`.
+- Provider registrations live in `src/<Namespace>/Providers/AppServiceProvider.hs`.
+- HTTP routes live in `src/<Namespace>/Routes/Api.hs`.
+- Versioned SQL DDL lives in `migrations/<timestamp>_<name>.sql`.
+
+Because every resource follows the exact same blueprint, an agent inspecting just one existing resource in your repository immediately has complete context to generate idiomatic, consistent code for every subsequent feature.
+
+### Simple Types Produce Clear Compiler Feedback
+
+Haskell's greatest strength in agentic workflows is GHC itself: the compiler catches missing fields, mismatched JSON types, unhandled `Maybe` cases, and wrong parameter types before code ever runs.
+
+Ask amplifies this advantage by keeping types intentionally simple. Instead of complex type families or deeply nested monad transformers that generate multi-page GHC error messages, Ask uses plain records of functions (Handles), `ReaderT Container IO` (`App`), and standard `GHC2021` dot syntax (`req.path`, `todo.title`, `svc.createTodo`). When an agent makes a mistake, GHC's error pinpoints the exact line and field, allowing the agent to self-correct in a single iteration.
+
+### Deterministic CLI Scaffolding and Auto-Wiring
+
+Rather than having an AI agent hand-author boilerplate files and risk forgetting to update `exposed-modules` in `*.cabal` or forgetting to mount a route, instruct your agent to use `ask-cli` first:
+
+```sh
+# Scaffold all 5 files + wire AppServiceProvider, Api.hs, and *.cabal automatically
+ask make:resource Invoice --dialect postgres
+
+# Synchronize *.cabal after manually creating or deleting any module under src/
+ask sync
+
+# Verify every compiled route without booting the database
+ask routes
+```
+
+Because `ask make:resource` wires imports and registrations cleanly at the `-- [ask:provider-imports]`, `-- [ask:providers]`, `-- [ask:route-imports]`, and `-- [ask:routes]` markers, agents spend their tokens on your real domain logic, SQL schemas, and validation rules rather than repetitive plumbing.
+
+### Fast In-Memory Verification Loops
+
+AI agents perform dramatically better when they have a fast, self-contained verification loop. Ask gives agents three rapid feedback commands:
+
+1. `ask sync && cabal build all --ghc-options="-Werror"` verifies full type safety and zero warnings.
+2. `cabal test --test-show-details=direct` executes both pure `mkInMemory*Repository` unit tests and end-to-end `withBootedAppWith` + `sqliteInMemory` + `Network.Wai.Test` HTTP suites in seconds without Docker or external database containers.
+3. `ask routes` confirms the exact HTTP verbs and URL paths registered in your router.
+
+## Recommended Agent Workflow
+
+When delegating a new feature to an AI coding agent in an Ask repository, a four-step loop yields the cleanest results:
+
+1. **Scaffold first**: Run `ask make:resource <Entity>` (or `ask make:migration <name>`) to create the conventional skeleton and wire `.cabal` automatically.
+2. **Edit inside-out**: Update the `.sql` migration first, then `Domain/<Entity>.hs` (fields, `FromSqlRow`, input DTOs, applicative validators), then `Repositories/<Entity>Repository.hs` (SQL queries + in-memory fake), then `Services/<Entity>Service.hs`, and finally `Controllers/<Entity>Controller.hs`.
+3. **Add tests at both layers**: Write a fast unit test in `test/<Namespace>/ServiceSpec.hs` using `mkInMemory<Entity>Repository` and `mkMemoryLogger`, plus an end-to-end HTTP test in `test/<Namespace>/IntegrationSpec.hs` using `withBootedAppWith` and `sqliteInMemory`.
+4. **Verify strictly**: Run `ask sync`, `cabal build all --ghc-options="-Werror"`, and `cabal test --test-show-details=direct`.
+
+## Project Instructions Template (`AGENTS.md` / `CLAUDE.md`)
+
+To give your AI coding assistant permanent, zero-drift context for your Ask repository, place an `AGENTS.md` (or `CLAUDE.md`) file at the root of your project:
+
+```markdown
+# Project Guidelines (Ask Haskell API)
+
+## Toolchain & Commands
+- Use `ask make:resource <Entity>` to scaffold new CRUD resources (Domain, Repository, Service, Controller, Migration + auto-wiring).
+- Always run `ask sync` after creating, renaming, or deleting any `.hs` file under `src/`.
+- Verify changes with `cabal build all --ghc-options="-Werror"` and `cabal test --test-show-details=direct`.
+- Inspect registered HTTP routes with `ask routes`.
+
+## Architecture Rules
+- Follow Ask's 4-layer Handle pattern:
+  - `Domain/`: pure records, DTOs, `ToJSON`/`FromJSON` (with `toEncoding = genericToEncoding defaultOptions`), `FromSqlRow` using `col`, and applicative `Validation ValidationErrors` validators. Never perform `IO` in `Domain/`.
+  - `Repositories/`: plain Handle records with both `mkSql*Repository :: DbHandle -> ...` (using `Ask.Db.QueryBuilder`) and `mkInMemory*Repository :: IO ...` (using `IORef`).
+  - `Services/`: business logic Handles taking `Logger` and repositories, plus `register*Service :: ContainerBuilder ()`.
+  - `Controllers/`: thin `AppHandler` functions using `requireParam`, `queryParamAs`, `validatedJsonBody`, `resolve`, `orAbortNotFound`, `ok`, `created`, `noContent`. Never name a function `show` (shadows `Prelude.show`); use `show<Entity>` instead.
+
+## Coding Standards
+- `GHC2021` with `OverloadedStrings`, `OverloadedRecordDot`, `DuplicateRecordFields`, `NoFieldSelectors`, `DerivingStrategies`, `DeriveAnyClass`.
+- Zero warnings under `-Wall -Werror`. Never use partial functions (`head`, `fromJust`, `read`).
+- Keep `-- [ask:provider-imports]`, `-- [ask:providers]`, `-- [ask:route-imports]`, and `-- [ask:routes]` markers intact.
+- Use `validatedJsonBody` for all `POST`/`PUT`/`PATCH` JSON payloads so validation accumulates all field errors into HTTP 422.
+- Always pair new endpoints with unit tests (`mkInMemory*Repository` + `mkMemoryLogger`) and HTTP E2E tests (`withBootedAppWith` + `sqliteInMemory` + `Network.Wai.Test`).
+```
+
+<Callout variant="tip">
+  Every documentation page on this site includes a **Copy as markdown** button at the top of the right-hand sidebar. You can copy any guide directly into your AI agent's context window when implementing specialized features like HS256 JWT authentication, STM rate limiting, or zero-copy streaming downloads.
+</Callout>
+
+## Reviewing Agent-Generated Ask Code
+
+Even with GHC checking every type, focus human code review on four areas that the compiler cannot verify on its own:
+
+1. **Positional `FromSqlRow` alignment**: Confirm that `col 0`, `col 1`, `col 2` in `Domain/` match the exact column order in `selectCols [...]` inside `Repositories/` and the table columns in `migrations/`.
+2. **Transaction boundaries**: Verify that multi-statement writes execute inside `withDbTransaction` (and that no slow external HTTP requests run inside an open transaction).
+3. **Security boundaries**: Confirm that protected route groups apply `jwtAuthMiddleware` **before** role guard middlewares, that `APP_DEBUG` stays `false` in production configs, and that file paths passed to `sendFile` or `saveBodyToFile` cannot traverse directories.
+4. **Error semantics**: Ensure missing records return `404` via `orAbortNotFound`, invalid input returns `422` via `validatedJsonBody`, and unauthorized access returns `401` or `403`.

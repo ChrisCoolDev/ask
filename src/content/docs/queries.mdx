@@ -1,0 +1,194 @@
+---
+title: Query Builder
+section: Database
+description: Build safe, dialect-agnostic SELECT, COUNT, INSERT, UPDATE, and DELETE queries with Ask's QueryBuilder.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+`Ask.Db.QueryBuilder` provides a clean, composable interface for building and executing parameterized SQL queries across both SQLite and PostgreSQL without duplicating SQL strings.
+
+Every query built through `QueryBuilder` automatically:
+
+- Double-quotes every table and column identifier via `quoteIdent` (safely escaping embedded `"` characters as `""`).
+- Emits `?` placeholders when `conn.dialect == SqliteDialect` and sequential `$1`, `$2`, `$3` placeholders when `conn.dialect == PostgresDialect`.
+- Passes all user-supplied values as bound `[SqlValue]` parameters, preventing SQL injection by construction.
+
+## Retrieving Results (`SelectQuery`)
+
+Start every `SELECT` query with `fromTable :: Text -> SelectQuery`, refine it left-to-right using `Data.Function.(&)`, and execute it against a `DbConnection` with `runSelect`:
+
+```haskell
+import Ask
+import Data.Function ((&))
+
+listBooks :: DbHandle -> Maybe Bool -> Maybe Text -> IO [Book]
+listBooks db mPublished mSearch = withDbConnection db $ \conn -> do
+  let baseQ =
+        fromTable "books"
+          & selectCols ["id", "title", "description", "published"]
+          & orderByCol "created_at" Desc
+          & orderByCol "id" Desc
+          & limitRows 50
+          & offsetRows 0
+      withPub = case mPublished of
+        Nothing   -> baseQ
+        Just flag -> baseQ & whereEq "published" flag
+      finalQ = case mSearch of
+        Nothing     -> withPub
+        Just needle -> withPub & whereContains "title" needle
+  runSelect @Book conn finalQ
+```
+
+### Selecting Specific Columns
+
+Calling `selectCols ["id", "title", "description", "published"]` explicitly lists the exact column order expected by your `FromSqlRow` instance (`col 0`, `col 1`, `col 2`, `col 3`). If `selectCols` is omitted, `renderSelect` emits `SELECT *`, though specifying columns explicitly is strongly recommended so future schema migrations adding columns never break positional `FromSqlRow` decoding.
+
+### Ordering, Limit, and Offset
+
+- `orderByCol :: Text -> SortDirection -> SelectQuery -> SelectQuery` appends `(col, Asc | Desc)` to `q.orderBy`. Multiple `orderByCol` calls produce comma-separated `ORDER BY` clauses in the order added.
+- `limitRows :: Int -> SelectQuery -> SelectQuery` sets `LIMIT n`.
+- `offsetRows :: Int -> SelectQuery -> SelectQuery` sets `OFFSET n`.
+
+### Fetching a Single Row
+
+To look up a single record by ID or unique key, combine `whereEq` with `limitRows 1`:
+
+```haskell
+findBookById :: DbHandle -> Int64 -> IO (Maybe Book)
+findBookById db bookId = withDbConnection db $ \conn -> do
+  rows <-
+    runSelect @Book conn $
+      fromTable "books"
+        & selectCols ["id", "title", "description", "published"]
+        & whereEq "id" bookId
+        & limitRows 1
+  pure $ case rows of
+    (book : _) -> Just book
+    []         -> Nothing
+```
+
+## Where Clauses and Conditions
+
+Multiple `where*` calls on a `SelectQuery` are combined with `AND` in the order applied. Every value-taking filter accepts any type with a `ToSqlValue` instance (`Int`, `Int64`, `Double`, `Scientific`, `Text`, `String`, `Bool`, `ByteString`, `UTCTime`, `UUID`, `Aeson.Value`, `Maybe a`).
+
+### Comparison Operators
+
+- `whereEq col val` (`"col" = ?`)
+- `whereNeq col val` (`"col" != ?`)
+- `whereGt col val` (`"col" > ?`)
+- `whereGte col val` (`"col" >= ?`)
+- `whereLt col val` (`"col" < ?`)
+- `whereLte col val` (`"col" <= ?`)
+
+### Pattern Matching and Safe Substring Search
+
+- `whereLike col pattern` (`"col" LIKE ?`): matches a raw SQL `LIKE` pattern you supply directly (such as `"Haskell%"`).
+- `whereContains col needle`: safely escapes `\`, `%`, and `_` inside `needle` using `escapeLikePattern` and wraps the escaped text in `%...%`. This guarantees that user search queries containing `%` or `_` behave as literal substring searches rather than unintended wildcards.
+
+### List Membership and Null Checks
+
+- `whereIn col vals` (`"col" IN (?, ?, ...)`): binds each element of `vals` as a separate parameter. When `vals` is empty (`[]`), `renderConditionB` safely emits `1 = 0` instead of invalid SQL `IN ()`, returning zero rows cleanly.
+- `whereNull col` (`"col" IS NULL`) and `whereNotNull col` (`"col" IS NOT NULL`): filter nullable columns with zero bind parameters.
+- `whereCond cond`: appends any `Condition` data constructor (`CondEq`, `CondNeq`, `CondGt`, `CondGte`, `CondLt`, `CondLte`, `CondLike`, `CondIn`, `CondIsNull`, `CondIsNotNull`) directly.
+
+## Counting Rows (`runCount`)
+
+`runCount :: DbConnection -> SelectQuery -> IO Int64` renders `SELECT COUNT(*) FROM "table" WHERE ...`, reusing the table and all `conditions` from a `SelectQuery` while automatically stripping `ORDER BY`, `LIMIT`, and `OFFSET`:
+
+```haskell
+totalPublished :: DbHandle -> IO Int64
+totalPublished db = withDbConnection db $ \conn ->
+  runCount conn (fromTable "books" & whereEq "published" True)
+```
+
+## Insert Statements
+
+Ask provides three insert helpers depending on whether you need the generated primary key, a full decoded row, or just the affected row count:
+
+### Inserting and Returning the ID (`runInsertReturningId`)
+
+`runInsertReturningId :: DbConnection -> Text -> [(Text, SqlValue)] -> IO Int64` executes `INSERT INTO ... RETURNING "id"` and decodes column `0` as `Int64`. This works seamlessly on PostgreSQL and on SQLite 3.35+ (bundled with `direct-sqlite`):
+
+```haskell
+newId <- withDbTransaction db $ \conn ->
+  runInsertReturningId conn "books"
+    [ ("title",       SqlText title)
+    , ("description", toSqlValue mDesc)
+    , ("published",   SqlBool False)
+    ]
+```
+
+### Inserting and Returning Full Rows (`runInsertReturning`)
+
+When your table computes server-side defaults (such as `created_at` timestamps or UUIDs) and you want the entire inserted row back in a single database round-trip, use `runInsertReturning`:
+
+```haskell
+inserted <- withDbTransaction db $ \conn ->
+  runInsertReturning @Book conn "books"
+    [ ("title",     SqlText title)
+    , ("published", SqlBool True)
+    ]
+    ["id", "title", "description", "published"]
+```
+
+### Standard Insert (`runInsert`)
+
+`runInsert :: DbConnection -> Text -> [(Text, SqlValue)] -> IO Int64` executes a plain `INSERT` and returns the number of affected rows. Passing an empty column list `[]` renders `INSERT INTO "table" DEFAULT VALUES`.
+
+<Callout variant="note">
+  If you target a SQLite table without `RETURNING`, `Ask.Db.Sqlite` also exports `sqliteLastInsertId :: DbConnection -> IO Int64`, which executes `SELECT last_insert_rowid()` on the active writer/transaction connection.
+</Callout>
+
+## Update and Delete Statements
+
+### Updating Rows (`runUpdate`)
+
+`runUpdate :: DbConnection -> Text -> [(Text, SqlValue)] -> [Condition] -> IO Int64` renders `UPDATE "table" SET ... WHERE ...` and returns the affected row count. On PostgreSQL, placeholder numbering continues seamlessly from the `SET` assignments into the `WHERE` conditions (for example `SET "title" = $1, "published" = $2 WHERE "id" = $3`):
+
+```haskell
+affected <- withDbTransaction db $ \conn ->
+  runUpdate conn "books"
+    [ ("title",     SqlText nextTitle)
+    , ("published", SqlBool True)
+    ]
+    [CondEq "id" (SqlInteger bookId)]
+```
+
+### Deleting Rows (`runDelete`)
+
+`runDelete :: DbConnection -> Text -> [Condition] -> IO Int64` renders `DELETE FROM "table" WHERE ...` and returns the number of deleted rows:
+
+```haskell
+deletedCount <- withDbConnection db $ \conn ->
+  runDelete conn "books" [CondEq "id" (SqlInteger bookId)]
+```
+
+## Inspecting Rendered SQL
+
+Every execution function has a pure rendering counterpart taking a `SqlDialect` (`SqliteDialect` or `PostgresDialect`) and returning `(Text, [SqlValue])`:
+
+```haskell
+renderSelect          :: SqlDialect -> SelectQuery -> (Text, [SqlValue])
+renderCount           :: SqlDialect -> SelectQuery -> (Text, [SqlValue])
+renderInsert          :: SqlDialect -> Text -> [(Text, SqlValue)] -> (Text, [SqlValue])
+renderInsertReturning :: SqlDialect -> Text -> [(Text, SqlValue)] -> [Text] -> (Text, [SqlValue])
+renderUpdate          :: SqlDialect -> Text -> [(Text, SqlValue)] -> [Condition] -> (Text, [SqlValue])
+renderDelete          :: SqlDialect -> Text -> [Condition] -> (Text, [SqlValue])
+```
+
+These pure renderers make it easy to log generated SQL during debugging or write deterministic unit tests verifying exact PostgreSQL and SQLite output without a live database.
+
+## Raw Parameterized SQL
+
+`QueryBuilder` deliberately focuses on clean single-table CRUD, filtering, sorting, counting, and pagination. Whenever you need multi-table `JOIN`s, `GROUP BY`, `HAVING`, `OR` predicates, window functions, or CTEs, execute parameterized raw SQL directly through `queryRows`, `queryOne`, and `executeSql` (on `DbConnection`) or `dbQuery`, `dbQueryOne`, and `dbExecute` (inside `AskM`):
+
+```haskell
+booksByAuthor :: DbHandle -> Text -> IO [Book]
+booksByAuthor db authorName = withDbConnection db $ \conn ->
+  let sql = case conn.dialect of
+        SqliteDialect   -> "SELECT b.id, b.title, b.description, b.published FROM books b INNER JOIN authors a ON a.id = b.author_id WHERE a.name = ? ORDER BY b.id DESC"
+        PostgresDialect -> "SELECT b.id, b.title, b.description, b.published FROM books b INNER JOIN authors a ON a.id = b.author_id WHERE a.name = $1 ORDER BY b.id DESC"
+   in queryRows @Book conn sql [SqlText authorName]
+```

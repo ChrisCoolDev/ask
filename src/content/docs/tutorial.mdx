@@ -1,0 +1,708 @@
+---
+title: Starter Tutorial
+section: Getting Started
+description: Build a complete multi-resource Library API in Ask with Authors, Books, SQL migrations, pagination, validation, OpenAPI docs, and Hspec tests.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+In this hands-on tutorial, we will build a complete, production-structured **Library API** from scratch using Ask. Rather than stopping at a single trivial table, our API will manage two related resources, **Authors** and **Books**, demonstrating how all of Ask's layers fit together:
+
+- Versioned SQLite migrations with a foreign key constraint between `books` and `authors`.
+- Pure domain models with `ToJSON`, `FromJSON`, `FromSqlRow`, and applicative validators.
+- Repository Handles powered by `Ask.Db.QueryBuilder` and `runPaginate`, paired with `IORef` in-memory fakes.
+- Cross-service composition where `BookService` depends on `AuthorService` via `resolveIn`.
+- RESTful controllers wired with `apiResource`, `requireDependency`, and interactive OpenAPI 3.1 Swagger UI.
+- Both in-memory unit tests and end-to-end WAI HTTP integration tests.
+
+## Step 1: Scaffold the Project
+
+Create a new Ask project using the CLI:
+
+```sh
+ask new library-api
+cd library-api
+```
+
+Open `library-api.cabal` to verify your `common warnings` stanza enables `GHC2021`, `DeriveAnyClass`, `DerivingStrategies`, `DuplicateRecordFields`, `NoFieldSelectors`, `OverloadedRecordDot`, and `OverloadedStrings`.
+
+### How to Create Files in Ask: CLI Generators vs. Manual Creation
+
+You never have to guess whether to create files by hand or use the CLI. Ask gives you two clean workflows:
+
+- **All-in-one vertical slice (`ask make:resource <Name>`)**: Running `ask make:resource Author` and `ask make:resource Book` creates the `Domain`, `Repository`, `Service`, `Controller`, and `.sql` migration files in one shot, auto-wires `AppServiceProvider.hs` and `Routes/Api.hs`, and syncs `library-api.cabal`. You then edit the generated files to match your fields.
+- **Layer-by-layer scaffolding**: You can also generate each layer individually as you follow this tutorial using `ask make:migration <name>`, `ask make:repository <Name>`, `ask make:service <Name>`, and `ask make:controller <Name>`. Every `ask make:*` command creates the boilerplate module in the right folder and automatically updates `exposed-modules` in `library-api.cabal`. For pure `Domain` modules created manually (there is no standalone `make:domain` command because `make:resource` creates it), simply create the file under `src/LibraryApi/Domain/` and run `ask sync`.
+
+In this tutorial, we walk through each layer step by step using the targeted `ask make:*` commands so you see exactly what every command creates and how all the pieces connect.
+
+<Callout variant="tip">
+  If you prefer scaffolding both full slices upfront, run `ask make:resource Author` and `ask make:resource Book` right now and edit the generated files in Steps 2 through 6 (ignoring any duplicate migration files).
+</Callout>
+
+## Step 2: Create the SQL Migration
+
+Generate a migration for both tables:
+
+```sh
+ask make:migration create_library_tables
+```
+
+Edit the generated file under `migrations/` (for example `migrations/20261211090000_create_library_tables.sql`) to define `authors` and `books` with an explicit foreign key constraint:
+
+```sql
+-- Migration: create_library_tables
+
+-- +ask Up
+CREATE TABLE IF NOT EXISTS "authors" (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  bio TEXT
+);
+
+CREATE TABLE IF NOT EXISTS "books" (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  author_id INTEGER NOT NULL,
+  published INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (author_id) REFERENCES authors(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_books_author_id ON "books" (author_id);
+
+-- +ask Down
+DROP INDEX IF EXISTS idx_books_author_id;
+DROP TABLE IF EXISTS "books";
+DROP TABLE IF EXISTS "authors";
+```
+
+Because `ask-db-sqlite` enables `PRAGMA foreign_keys = ON` automatically on startup, SQLite enforces the `author_id` foreign key at the database level in addition to our service-level checks.
+
+## Step 3: Define the Domain Layer
+
+Pure domain modules live under `src/LibraryApi/Domain/`. If you ran `ask make:resource Author` and `ask make:resource Book`, these two files already exist and you can edit them directly. Otherwise, create the `src/LibraryApi/Domain/` directory and add `Author.hs` and `Book.hs` manually, then run `ask sync` so Cabal registers both modules automatically:
+
+```sh
+mkdir -p src/LibraryApi/Domain
+```
+
+### Author Domain (`src/LibraryApi/Domain/Author.hs`)
+
+Create (or update) `src/LibraryApi/Domain/Author.hs`:
+
+```haskell
+module LibraryApi.Domain.Author
+  ( Author (..)
+  , CreateAuthorInput (..)
+  , validateCreateAuthor
+  ) where
+
+import Ask
+import Data.Aeson (FromJSON, ToJSON (..), defaultOptions, genericToEncoding)
+import Data.Int (Int64)
+import Data.Text (Text)
+import GHC.Generics (Generic)
+
+data Author = Author
+  { id   :: !Int64
+  , name :: !Text
+  , bio  :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+instance ToJSON Author where
+  toEncoding = genericToEncoding defaultOptions
+
+instance FromSqlRow Author where
+  fromSqlRow row =
+    Author
+      <$> col 0 row
+      <*> col 1 row
+      <*> col 2 row
+
+data CreateAuthorInput = CreateAuthorInput
+  { name :: !Text
+  , bio  :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+instance ToJSON CreateAuthorInput where
+  toEncoding = genericToEncoding defaultOptions
+
+validateCreateAuthor :: CreateAuthorInput -> Validation ValidationErrors CreateAuthorInput
+validateCreateAuthor raw =
+  CreateAuthorInput
+    <$> field "name" [notBlank, lengthBetween 2 100] raw.name
+    <*> optionalField "bio" [maxLength 500] raw.bio
+```
+
+### Book Domain (`src/LibraryApi/Domain/Book.hs`)
+
+Create `src/LibraryApi/Domain/Book.hs`:
+
+```haskell
+module LibraryApi.Domain.Book
+  ( Book (..)
+  , CreateBookInput (..)
+  , UpdateBookInput (..)
+  , validateCreateBook
+  , validateUpdateBook
+  ) where
+
+import Ask
+import Data.Aeson (FromJSON, ToJSON (..), defaultOptions, genericToEncoding)
+import Data.Int (Int64)
+import Data.Text (Text)
+import GHC.Generics (Generic)
+
+data Book = Book
+  { id        :: !Int64
+  , title     :: !Text
+  , authorId  :: !Int64
+  , published :: !Bool
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+instance ToJSON Book where
+  toEncoding = genericToEncoding defaultOptions
+
+instance FromSqlRow Book where
+  fromSqlRow row =
+    Book
+      <$> col 0 row
+      <*> col 1 row
+      <*> col 2 row
+      <*> col 3 row
+
+data CreateBookInput = CreateBookInput
+  { title    :: !Text
+  , authorId :: !Int64
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+instance ToJSON CreateBookInput where
+  toEncoding = genericToEncoding defaultOptions
+
+data UpdateBookInput = UpdateBookInput
+  { title     :: !(Maybe Text)
+  , published :: !(Maybe Bool)
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+instance ToJSON UpdateBookInput where
+  toEncoding = genericToEncoding defaultOptions
+
+validateCreateBook :: CreateBookInput -> Validation ValidationErrors CreateBookInput
+validateCreateBook raw =
+  CreateBookInput
+    <$> field "title" [notBlank, lengthBetween 2 160] raw.title
+    <*> field "authorId" [positive] raw.authorId
+
+validateUpdateBook :: UpdateBookInput -> Validation ValidationErrors UpdateBookInput
+validateUpdateBook raw =
+  UpdateBookInput
+    <$> optionalField "title" [notBlank, lengthBetween 2 160] raw.title
+    <*> pure raw.published
+```
+
+After creating both domain files, run `ask sync` to add `LibraryApi.Domain.Author` and `LibraryApi.Domain.Book` to `exposed-modules` in `library-api.cabal`:
+
+```sh
+ask sync
+```
+
+## Step 4: Scaffold and Implement Repository Handles
+
+You do not need to create repository files by hand. Use `ask make:repository` to generate both modules and update `library-api.cabal` automatically (skip this command if you already ran `ask make:resource`):
+
+```sh
+ask make:repository Author
+ask make:repository Book
+```
+
+This scaffolds `src/LibraryApi/Repositories/AuthorRepository.hs` and `src/LibraryApi/Repositories/BookRepository.hs` with SQL and in-memory Handle templates ready to customize.
+
+### Author Repository (`src/LibraryApi/Repositories/AuthorRepository.hs`)
+
+Open `src/LibraryApi/Repositories/AuthorRepository.hs` and update it to add paginated queries via `runPaginate` alongside a matching `paginateList` in-memory fake:
+
+```haskell
+module LibraryApi.Repositories.AuthorRepository
+  ( AuthorRepository (..)
+  , mkSqlAuthorRepository
+  , mkInMemoryAuthorRepository
+  ) where
+
+import Ask
+import Data.Function ((&))
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.Int (Int64)
+import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+import LibraryApi.Domain.Author (Author (..))
+
+data AuthorRepository = AuthorRepository
+  { listPaginated :: PageRequest -> IO (Paginated Author)
+  , findById      :: Int64 -> IO (Maybe Author)
+  , create        :: Text -> Maybe Text -> IO Author
+  }
+
+authorCols :: [Text]
+authorCols = ["id", "name", "bio"]
+
+mkSqlAuthorRepository :: DbHandle -> AuthorRepository
+mkSqlAuthorRepository db =
+  AuthorRepository
+    { listPaginated = \pageReq ->
+        runPaginate @Author db (fromTable "authors" & selectCols authorCols & orderByCol "id" Asc) pageReq
+    , findById = \aid -> withDbConnection db $ \conn -> do
+        rows <- runSelect @Author conn (fromTable "authors" & selectCols authorCols & whereEq "id" aid & limitRows 1)
+        pure $ case rows of
+          (a : _) -> Just a
+          []      -> Nothing
+    , create = \authorName mBio -> withDbTransaction db $ \conn -> do
+        newId <- runInsertReturningId conn "authors"
+          [ ("name", SqlText authorName)
+          , ("bio",  toSqlValue mBio)
+          ]
+        pure Author {id = newId, name = authorName, bio = mBio}
+    }
+
+mkInMemoryAuthorRepository :: IO AuthorRepository
+mkInMemoryAuthorRepository = do
+  ref <- newIORef Map.empty
+  pure
+    AuthorRepository
+      { listPaginated = \pageReq -> paginateList pageReq . Map.elems <$> readIORef ref
+      , findById = \aid -> Map.lookup aid <$> readIORef ref
+      , create = \authorName mBio -> atomicModifyIORef' ref $ \m ->
+          let nextId = maybe 1 ((+ 1) . fst) (Map.lookupMax m)
+              author = Author {id = nextId, name = authorName, bio = mBio}
+           in (Map.insert nextId author m, author)
+      }
+```
+
+### Book Repository (`src/LibraryApi/Repositories/BookRepository.hs`)
+
+```haskell
+module LibraryApi.Repositories.BookRepository
+  ( BookRepository (..)
+  , mkSqlBookRepository
+  , mkInMemoryBookRepository
+  ) where
+
+import Ask
+import Data.Function ((&))
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.Int (Int64)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
+import Data.Text (Text)
+import LibraryApi.Domain.Book (Book (..))
+
+data BookRepository = BookRepository
+  { listAll    :: Maybe Int64 -> IO [Book]
+  , findById   :: Int64 -> IO (Maybe Book)
+  , create     :: Text -> Int64 -> IO Book
+  , update     :: Int64 -> Maybe Text -> Maybe Bool -> IO (Maybe Book)
+  , deleteById :: Int64 -> IO Bool
+  }
+
+bookCols :: [Text]
+bookCols = ["id", "title", "author_id", "published"]
+
+mkSqlBookRepository :: DbHandle -> BookRepository
+mkSqlBookRepository db =
+  BookRepository
+    { listAll = \mAuthorId -> withDbConnection db $ \conn -> do
+        let baseQ = fromTable "books" & selectCols bookCols & orderByCol "id" Asc
+            finalQ = maybe baseQ (\aid -> baseQ & whereEq "author_id" aid) mAuthorId
+        runSelect @Book conn finalQ
+    , findById = \bid -> withDbConnection db $ \conn -> do
+        rows <- runSelect @Book conn (fromTable "books" & selectCols bookCols & whereEq "id" bid & limitRows 1)
+        pure $ case rows of
+          (b : _) -> Just b
+          []      -> Nothing
+    , create = \bookTitle aid -> withDbTransaction db $ \conn -> do
+        newId <- runInsertReturningId conn "books"
+          [ ("title",     SqlText bookTitle)
+          , ("author_id", SqlInteger aid)
+          , ("published", SqlBool False)
+          ]
+        pure Book {id = newId, title = bookTitle, authorId = aid, published = False}
+    , update = \bid mTitle mPub -> withDbTransaction db $ \conn -> do
+        rows <- runSelect @Book conn (fromTable "books" & selectCols bookCols & whereEq "id" bid & limitRows 1)
+        case rows of
+          [] -> pure Nothing
+          (existing : _) -> do
+            let nextTitle = fromMaybe existing.title mTitle
+                nextPub   = fromMaybe existing.published mPub
+            _ <- runUpdate conn "books"
+              [("title", SqlText nextTitle), ("published", SqlBool nextPub)]
+              [CondEq "id" (SqlInteger bid)]
+            pure (Just existing {title = nextTitle, published = nextPub})
+    , deleteById = \bid -> withDbConnection db $ \conn -> do
+        n <- runDelete conn "books" [CondEq "id" (SqlInteger bid)]
+        pure (n > 0)
+    }
+
+mkInMemoryBookRepository :: IO BookRepository
+mkInMemoryBookRepository = do
+  ref <- newIORef Map.empty
+  pure
+    BookRepository
+      { listAll = \mAuthorId -> do
+          allBooks <- Map.elems <$> readIORef ref
+          pure $ maybe allBooks (\aid -> filter (\b -> b.authorId == aid) allBooks) mAuthorId
+      , findById = \bid -> Map.lookup bid <$> readIORef ref
+      , create = \bookTitle aid -> atomicModifyIORef' ref $ \m ->
+          let nextId = maybe 1 ((+ 1) . fst) (Map.lookupMax m)
+              book = Book {id = nextId, title = bookTitle, authorId = aid, published = False}
+           in (Map.insert nextId book m, book)
+      , update = \bid mTitle mPub -> atomicModifyIORef' ref $ \m ->
+          case Map.lookup bid m of
+            Nothing -> (m, Nothing)
+            Just existing ->
+              let nextBook = existing {title = fromMaybe existing.title mTitle, published = fromMaybe existing.published mPub}
+               in (Map.insert bid nextBook m, Just nextBook)
+      , deleteById = \bid -> atomicModifyIORef' ref $ \m ->
+          if Map.member bid m then (Map.delete bid m, True) else (m, False)
+      }
+```
+
+## Step 5: Scaffold and Wire Services
+
+Generate both service modules using `ask make:service` (skip this command if you already ran `ask make:resource`):
+
+```sh
+ask make:service Author
+ask make:service Book
+```
+
+This creates `src/LibraryApi/Services/AuthorService.hs` and `src/LibraryApi/Services/BookService.hs` and syncs `library-api.cabal` automatically.
+
+### Author Service (`src/LibraryApi/Services/AuthorService.hs`)
+
+Update `src/LibraryApi/Services/AuthorService.hs`:
+
+```haskell
+module LibraryApi.Services.AuthorService
+  ( AuthorService (..)
+  , mkAuthorService
+  , registerAuthorService
+  ) where
+
+import Ask
+import Data.Aeson (toJSON)
+import Data.Int (Int64)
+import Data.Text qualified as T
+import LibraryApi.Domain.Author (Author (..), CreateAuthorInput (..))
+import LibraryApi.Repositories.AuthorRepository (AuthorRepository (..), mkSqlAuthorRepository)
+
+data AuthorService = AuthorService
+  { listAuthors  :: PageRequest -> IO (Paginated Author)
+  , getAuthor    :: Int64 -> IO (Maybe Author)
+  , createAuthor :: CreateAuthorInput -> IO Author
+  }
+
+mkAuthorService :: Logger -> AuthorRepository -> AuthorService
+mkAuthorService logger repo =
+  AuthorService
+    { listAuthors = repo.listPaginated
+    , getAuthor   = repo.findById
+    , createAuthor = \inp -> do
+        author <- repo.create (T.strip inp.name) (T.strip <$> inp.bio)
+        writeLog logger Info "Author created" [("id", toJSON author.id)]
+        pure author
+    }
+
+registerAuthorService :: ContainerBuilder ()
+registerAuthorService = do
+  db     <- resolveIn @DbHandle
+  logger <- resolveIn @Logger
+  let repo = mkSqlAuthorRepository db
+      svc  = mkAuthorService logger repo
+  singleton repo
+  singleton svc
+```
+
+### Book Service (`src/LibraryApi/Services/BookService.hs`)
+
+Notice how `registerBookService` resolves `AuthorService` from the container so `createBook` can check whether the referenced author exists before inserting:
+
+```haskell
+module LibraryApi.Services.BookService
+  ( BookService (..)
+  , mkBookService
+  , registerBookService
+  ) where
+
+import Ask
+import Data.Aeson (toJSON)
+import Data.Int (Int64)
+import Data.Text (Text)
+import Data.Text qualified as T
+import LibraryApi.Domain.Book (Book (..), CreateBookInput (..), UpdateBookInput (..))
+import LibraryApi.Repositories.BookRepository (BookRepository (..), mkSqlBookRepository)
+import LibraryApi.Services.AuthorService (AuthorService (..))
+
+data BookService = BookService
+  { listBooks  :: Maybe Int64 -> IO [Book]
+  , getBook    :: Int64 -> IO (Maybe Book)
+  , createBook :: CreateBookInput -> IO (Either Text Book)
+  , updateBook :: Int64 -> UpdateBookInput -> IO (Maybe Book)
+  , deleteBook :: Int64 -> IO Bool
+  }
+
+mkBookService :: Logger -> BookRepository -> AuthorService -> BookService
+mkBookService logger repo authorSvc =
+  BookService
+    { listBooks = repo.listAll
+    , getBook   = repo.findById
+    , createBook = \inp -> do
+        mAuthor <- authorSvc.getAuthor inp.authorId
+        case mAuthor of
+          Nothing -> pure (Left "Author does not exist")
+          Just _ -> do
+            book <- repo.create (T.strip inp.title) inp.authorId
+            writeLog logger Info "Book created" [("id", toJSON book.id), ("author_id", toJSON book.authorId)]
+            pure (Right book)
+    , updateBook = \bid inp -> repo.update bid (T.strip <$> inp.title) inp.published
+    , deleteBook = repo.deleteById
+    }
+
+registerBookService :: ContainerBuilder ()
+registerBookService = do
+  db        <- resolveIn @DbHandle
+  logger    <- resolveIn @Logger
+  authorSvc <- resolveIn @AuthorService
+  let repo = mkSqlBookRepository db
+      svc  = mkBookService logger repo authorSvc
+  singleton repo
+  singleton svc
+```
+
+## Step 6: Scaffold Controllers, Providers, Routes, and OpenAPI Docs
+
+### Controllers
+
+Generate both controller modules using `ask make:controller` (skip this command if you already ran `ask make:resource`):
+
+```sh
+ask make:controller Author
+ask make:controller Book
+```
+
+This creates `src/LibraryApi/Controllers/AuthorController.hs` and `src/LibraryApi/Controllers/BookController.hs` with `AppHandler` and `AppResource` boilerplate and syncs `library-api.cabal`.
+
+Update `src/LibraryApi/Controllers/AuthorController.hs`:
+
+```haskell
+module LibraryApi.Controllers.AuthorController (index, showAuthor, store, resource) where
+
+import Ask
+import Data.Int (Int64)
+import LibraryApi.Domain.Author (validateCreateAuthor)
+import LibraryApi.Services.AuthorService (AuthorService (..))
+
+index :: AppHandler
+index req = do
+  pageReq <- pageRequest req
+  svc     <- resolve @AuthorService
+  liftIO (svc.listAuthors pageReq) >>= ok
+
+showAuthor :: AppHandler
+showAuthor req = do
+  aid     <- requireParam @Int64 "id" req
+  svc     <- resolve @AuthorService
+  mAuthor <- liftIO (svc.getAuthor aid)
+  orAbortNotFound "Author not found" mAuthor >>= ok
+
+store :: AppHandler
+store req = do
+  payload <- validatedJsonBody validateCreateAuthor req
+  svc     <- resolve @AuthorService
+  liftIO (svc.createAuthor payload) >>= created
+
+resource :: AppResource
+resource =
+  emptyResource
+    { index = Just index
+    , show  = Just showAuthor
+    , store = Just store
+    }
+```
+
+Update `src/LibraryApi/Controllers/BookController.hs`:
+
+```haskell
+module LibraryApi.Controllers.BookController (index, showBook, store, update, destroy, resource) where
+
+import Ask
+import Data.Int (Int64)
+import LibraryApi.Domain.Book (validateCreateBook, validateUpdateBook)
+import LibraryApi.Services.BookService (BookService (..))
+
+index :: AppHandler
+index req = case queryParamAs @Int64 "author_id" req of
+  Left err -> abortBadRequest err
+  Right mAuthorId -> do
+    svc <- resolve @BookService
+    liftIO (svc.listBooks mAuthorId) >>= ok
+
+showBook :: AppHandler
+showBook req = do
+  bid   <- requireParam @Int64 "id" req
+  svc   <- resolve @BookService
+  mBook <- liftIO (svc.getBook bid)
+  orAbortNotFound "Book not found" mBook >>= ok
+
+store :: AppHandler
+store req = do
+  payload <- validatedJsonBody validateCreateBook req
+  svc     <- resolve @BookService
+  res     <- liftIO (svc.createBook payload)
+  book    <- eitherAbort (\msg -> mkHttpError 404 "AUTHOR_NOT_FOUND" msg Nothing) res
+  created book
+
+update :: AppHandler
+update req = do
+  bid     <- requireParam @Int64 "id" req
+  payload <- validatedJsonBody validateUpdateBook req
+  svc     <- resolve @BookService
+  mBook   <- liftIO (svc.updateBook bid payload)
+  orAbortNotFound "Book not found" mBook >>= ok
+
+destroy :: AppHandler
+destroy req = do
+  bid     <- requireParam @Int64 "id" req
+  svc     <- resolve @BookService
+  deleted <- liftIO (svc.deleteBook bid)
+  if deleted then noContent else abortNotFound "Book not found"
+
+resource :: AppResource
+resource =
+  emptyResource
+    { index   = Just index
+    , show    = Just showBook
+    , store   = Just store
+    , update  = Just update
+    , destroy = Just destroy
+    }
+```
+
+### Providers, Routes, and `App.hs`
+
+If you scaffolded with `ask make:resource Author` and `ask make:resource Book`, Ask already auto-wired `AppServiceProvider.hs` and `Routes/Api.hs` for you at the `-- [ask:...]` markers. If you used the targeted `ask make:repository`, `ask make:service`, and `ask make:controller` commands, wire both services and routes now.
+
+Register `AuthorService` **before** `BookService` in `src/LibraryApi/Providers/AppServiceProvider.hs` (because `registerBookService` calls `resolveIn @AuthorService`):
+
+```haskell
+module LibraryApi.Providers.AppServiceProvider (appProviders) where
+
+import Ask (ContainerBuilder)
+import LibraryApi.Services.AuthorService (registerAuthorService)
+import LibraryApi.Services.BookService (registerBookService)
+
+appProviders :: ContainerBuilder ()
+appProviders = do
+  registerAuthorService
+  registerBookService
+```
+
+Wire both resources in `src/LibraryApi/Routes/Api.hs`:
+
+```haskell
+module LibraryApi.Routes.Api (apiRoutes) where
+
+import Ask
+import LibraryApi.Controllers.AuthorController qualified as AuthorController
+import LibraryApi.Controllers.BookController qualified as BookController
+import LibraryApi.Controllers.HealthController qualified as HealthController
+
+apiRoutes :: AppRoutes
+apiRoutes = group "/api/v1" $ do
+  get "/health" HealthController.index
+  apiResource "/authors" AuthorController.resource
+  apiResource "/books"   BookController.resource
+```
+
+Finally, update `src/LibraryApi/App.hs` to validate dependencies at boot and expose OpenAPI 3.1 Swagger UI at `/docs`:
+
+```haskell
+module LibraryApi.App (app) where
+
+import Ask
+import Ask.Db.Sqlite (sqliteFromEnv)
+import LibraryApi.Providers.AppServiceProvider (appProviders)
+import LibraryApi.Routes.Api (apiRoutes)
+import LibraryApi.Services.AuthorService (AuthorService)
+import LibraryApi.Services.BookService (BookService)
+
+docInfo :: OpenApiInfo
+docInfo =
+  OpenApiInfo
+    { title       = "Library API"
+    , version     = "1.0.0"
+    , description = Just "Authors and Books REST API built with Ask"
+    }
+
+app :: AskApp
+app = configureApp $ do
+  useAppName "LibraryApi"
+  useDatabase (sqliteFromEnv "library.sqlite3")
+  register appProviders
+  requireDependency @AuthorService
+  requireDependency @BookService
+  useRoutes $ do
+    apiRoutes
+    let compiledApi = buildRouter apiRoutes
+    get "/openapi.json" (openApiJsonHandler docInfo compiledApi)
+    get "/docs"         (swaggerUiHandler "/openapi.json")
+```
+
+## Step 7: Sync, Inspect Routes, and Run
+
+Run `ask sync`, inspect the route table, and boot the dev server:
+
+```sh
+ask sync
+ask routes
+ask dev
+```
+
+Exercise the full workflow with `curl`:
+
+```sh
+# 1. Create an author (201 Created)
+curl -X POST http://localhost:8080/api/v1/authors \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Martin Fowler", "bio": "Author of Refactoring"}'
+
+# 2. Fetch paginated authors (200 OK with data + meta)
+curl "http://localhost:8080/api/v1/authors?page=1&per_page=10"
+
+# 3. Try creating a book with a missing author (404 AUTHOR_NOT_FOUND)
+curl -X POST http://localhost:8080/api/v1/books \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Refactoring", "authorId": 999}'
+
+# 4. Create a book linked to Author 1 (201 Created)
+curl -X POST http://localhost:8080/api/v1/books \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Refactoring", "authorId": 1}'
+
+# 5. Filter books by author_id (200 OK)
+curl "http://localhost:8080/api/v1/books?author_id=1"
+```
+
+Open `http://localhost:8080/docs` in your browser to explore every endpoint interactively via Swagger UI.
+
+<Callout variant="tip">
+  As a next step, follow [HTTP Tests](/docs/http-tests) to add a `test/LibraryApi/IntegrationSpec.hs` suite that boots `app { dbOpener = Just sqliteInMemory }` and tests all five `curl` scenarios above automatically in milliseconds.
+</Callout>

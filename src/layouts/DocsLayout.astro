@@ -1,0 +1,467 @@
+---
+import type { MarkdownHeading } from "astro";
+import Header from "../components/Header.astro";
+import SubHeader from "../components/SubHeader.astro";
+import Sidebar from "../components/Sidebar.astro";
+import TableOfContents from "../components/TableOfContents.astro";
+import Footer from "../components/Footer.astro";
+import SearchModal from "../components/SearchModal.astro";
+import { getPrevNext } from "../data/navigation";
+import "../styles/global.css";
+
+interface Props {
+  title: string;
+  section: string;
+  description: string;
+  slug: string;
+  headings: MarkdownHeading[];
+  rawMarkdown: string;
+}
+
+const { title, section, description, slug, headings, rawMarkdown } =
+  Astro.props;
+const { prev, next } = getPrevNext(slug);
+const siteName = "Ask Framework";
+const pageTitle = `${title} | ${siteName}`;
+const canonicalUrl = new URL(
+  `/docs/${slug}`,
+  Astro.site ?? Astro.url,
+).toString();
+const ogImageUrl = new URL("/og-image.png", Astro.site ?? Astro.url).toString();
+const structuredData = {
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  headline: title,
+  description,
+  articleSection: section,
+  inLanguage: "en",
+  url: canonicalUrl,
+  image: ogImageUrl,
+  author: {
+    "@type": "Person",
+    name: "Christian Ludovic",
+    url: "https://chris.qalive.online",
+  },
+  publisher: {
+    "@type": "Organization",
+    name: siteName,
+    url: new URL("/", Astro.site ?? Astro.url).toString(),
+  },
+  isPartOf: {
+    "@type": "WebSite",
+    name: `${siteName} Documentation`,
+    url: new URL("/", Astro.site ?? Astro.url).toString(),
+  },
+};
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={description} />
+    <meta
+      name="keywords"
+      content={`Ask, Haskell, web framework, REST API, WAI, Warp, ReaderT, ${section}, ${title}`}
+    />
+    <meta name="author" content="ChrisCoolDev" />
+    <meta name="robots" content="index, follow" />
+    <meta name="generator" content={Astro.generator} />
+    <meta name="theme-color" content="#111110" />
+    <meta name="color-scheme" content="light" />
+    <link rel="canonical" href={canonicalUrl} />
+
+    <!-- Favicons & App Icons -->
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content={siteName} />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonicalUrl} />
+    <meta property="og:image" content={ogImageUrl} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Ask: The Haskell Web Framework Built for Clean APIs"
+    />
+    <meta property="article:section" content={section} />
+
+    <!-- Twitter / X Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={pageTitle} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImageUrl} />
+    <meta
+      name="twitter:image:alt"
+      content="Ask: The Haskell Web Framework Built for Clean APIs"
+    />
+
+    <!-- Structured Data -->
+    <script
+      type="application/ld+json"
+      set:html={JSON.stringify(structuredData)}
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <Header />
+    <SubHeader />
+
+    <div class="docs-shell">
+      <Sidebar currentSlug={slug} />
+
+      <main class="docs-main">
+        <article class="docs-article">
+          <p class="docs-eyebrow">{section}</p>
+          <h1 class="docs-title">{title}</h1>
+
+          <div class="docs-prose">
+            <slot />
+          </div>
+
+          {(prev || next) && (
+            <nav class="docs-pagination" aria-label="Pagination">
+              {prev && (
+                <a href={`/docs/${prev.slug}`} class="pagination-card">
+                  <span class="pagination-label">Previous</span>
+                  <span class="pagination-title">← {prev.title}</span>
+                </a>
+              )}
+              {next && (
+                <a
+                  href={`/docs/${next.slug}`}
+                  class="pagination-card pagination-card--next"
+                >
+                  <span class="pagination-label">Next</span>
+                  <span class="pagination-title">{next.title} →</span>
+                </a>
+              )}
+            </nav>
+          )}
+        </article>
+      </main>
+
+      <TableOfContents headings={headings} rawMarkdown={rawMarkdown} />
+    </div>
+
+    <Footer />
+    <SearchModal />
+
+    <script>
+      // Dropdowns (Community & Version)
+      document.querySelectorAll("[data-dropdown-trigger]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const name = btn.getAttribute("data-dropdown-trigger");
+          const root = btn.closest("[data-dropdown]");
+          const isOpen = root?.getAttribute("data-open") === "true";
+
+          document.querySelectorAll("[data-dropdown]").forEach((el) => {
+            el.setAttribute("data-open", "false");
+            el.querySelector("[data-dropdown-trigger]")?.setAttribute(
+              "aria-expanded",
+              "false",
+            );
+          });
+
+          if (!isOpen && root) {
+            root.setAttribute("data-open", "true");
+            btn.setAttribute("aria-expanded", "true");
+          }
+          void name;
+        });
+      });
+
+      document.addEventListener("click", () => {
+        document.querySelectorAll("[data-dropdown]").forEach((el) => {
+          el.setAttribute("data-open", "false");
+          el.querySelector("[data-dropdown-trigger]")?.setAttribute(
+            "aria-expanded",
+            "false",
+          );
+        });
+      });
+
+      // Mobile sidebar drawer
+      const mobileToggle = document.getElementById("mobile-menu-toggle");
+      const sidebar = document.getElementById("docs-sidebar");
+      const backdrop = document.getElementById("sidebar-backdrop");
+
+      const setSidebarOpen = (open: boolean) => {
+        sidebar?.setAttribute("data-open", open ? "true" : "false");
+        backdrop?.setAttribute("data-open", open ? "true" : "false");
+        mobileToggle?.setAttribute("aria-expanded", open ? "true" : "false");
+      };
+
+      mobileToggle?.addEventListener("click", () => {
+        const isOpen = sidebar?.getAttribute("data-open") === "true";
+        setSidebarOpen(!isOpen);
+      });
+
+      backdrop?.addEventListener("click", () => setSidebarOpen(false));
+
+      // Sidebar accordions
+      document.querySelectorAll(".sidebar-group-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const group = btn.closest(".sidebar-group");
+          const expanded = group?.getAttribute("data-expanded") === "true";
+          group?.setAttribute("data-expanded", expanded ? "false" : "true");
+          btn.setAttribute("aria-expanded", expanded ? "false" : "true");
+        });
+      });
+
+      // CodeTabs initialization
+      document.querySelectorAll("[data-code-tabs]").forEach((container) => {
+        const buttons = container.querySelectorAll(".code-tab-btn");
+        const panelsContainer = container.querySelector(".code-tabs-panels");
+        const panels = panelsContainer
+          ? Array.from(panelsContainer.children)
+          : [];
+
+        panels.forEach((panel, idx) => {
+          panel.classList.add("code-tabs-panel");
+          if (idx === 0) panel.classList.add("is-active");
+        });
+
+        buttons.forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const targetIdx = Number(btn.getAttribute("data-tab-index"));
+            buttons.forEach((b, i) => {
+              const active = i === targetIdx;
+              b.classList.toggle("is-active", active);
+              b.setAttribute("aria-selected", active ? "true" : "false");
+            });
+            panels.forEach((panel, i) => {
+              panel.classList.toggle("is-active", i === targetIdx);
+            });
+          });
+        });
+      });
+
+      // Wrap Shiki <pre> blocks & add Copy buttons
+      document.querySelectorAll(".docs-prose pre.astro-code").forEach((pre) => {
+        if (pre.parentElement?.classList.contains("code-block-wrap")) return;
+        const wrap = document.createElement("div");
+        wrap.className = "code-block-wrap";
+        pre.parentNode?.insertBefore(wrap, pre);
+        wrap.appendChild(pre);
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "code-copy-btn";
+        copyBtn.setAttribute("aria-label", "Copy code");
+        copyBtn.innerHTML =
+          '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" stroke="currentColor" stroke-width="1.25"/><path d="M11 5V2.5H2.5V11H5" stroke="currentColor" stroke-width="1.25"/></svg><span>Copy</span>';
+
+        copyBtn.addEventListener("click", async () => {
+          const code = pre.querySelector("code")?.textContent ?? "";
+          await navigator.clipboard.writeText(code);
+          copyBtn.classList.add("is-copied");
+          const label = copyBtn.querySelector("span");
+          if (label) label.textContent = "Copied";
+          setTimeout(() => {
+            copyBtn.classList.remove("is-copied");
+            if (label) label.textContent = "Copy";
+          }, 1600);
+        });
+
+        wrap.appendChild(copyBtn);
+      });
+
+      // Copy page as Markdown
+      const copyMdBtn = document.getElementById("copy-markdown-btn");
+      const copyMdLabel = document.getElementById("copy-markdown-label");
+      const rawMdEl = document.getElementById("raw-page-markdown");
+
+      copyMdBtn?.addEventListener("click", async () => {
+        const md = rawMdEl?.textContent ?? "";
+        await navigator.clipboard.writeText(md);
+        copyMdBtn.classList.add("is-copied");
+        if (copyMdLabel) copyMdLabel.textContent = "Copied markdown!";
+        setTimeout(() => {
+          copyMdBtn.classList.remove("is-copied");
+          if (copyMdLabel) copyMdLabel.textContent = "Copy as markdown";
+        }, 1800);
+      });
+
+      // Table of Contents scroll spy
+      const tocLinks = Array.from(document.querySelectorAll(".toc-link"));
+      const headingEls = tocLinks
+        .map((link) => {
+          const slug = link.getAttribute("data-toc-slug");
+          return slug ? document.getElementById(slug) : null;
+        })
+        .filter((el): el is HTMLElement => el !== null);
+
+      if (headingEls.length > 0 && "IntersectionObserver" in window) {
+        const setActiveToc = (id: string) => {
+          tocLinks.forEach((link) => {
+            link.classList.toggle(
+              "is-active",
+              link.getAttribute("data-toc-slug") === id,
+            );
+          });
+        };
+
+        setActiveToc(headingEls[0].id);
+
+        const observer = new IntersectionObserver(
+          (entries) => {
+            const visible = entries
+              .filter((e) => e.isIntersecting)
+              .sort(
+                (a, b) => a.boundingClientRect.top - b.boundingClientRect.top,
+              );
+            if (visible.length > 0) {
+              setActiveToc(visible[0].target.id);
+            }
+          },
+          { rootMargin: "-120px 0px -65% 0px", threshold: 0 },
+        );
+
+        headingEls.forEach((el) => observer.observe(el));
+      }
+
+      // Search Modal (Cmd+K / Ctrl+K)
+      interface SearchEntry {
+        slug: string;
+        title: string;
+        section: string;
+        description: string;
+        headings: string[];
+        excerpt: string;
+      }
+
+      const searchBackdrop = document.getElementById("search-modal-backdrop");
+      const searchInput = document.getElementById(
+        "search-modal-input",
+      ) as HTMLInputElement | null;
+      const searchResults = document.getElementById("search-results");
+      let searchIndex: SearchEntry[] | null = null;
+      let selectedIndex = -1;
+
+      const loadIndex = async () => {
+        if (searchIndex !== null) return searchIndex;
+        const res = await fetch("/search-index.json");
+        searchIndex = (await res.json()) as SearchEntry[];
+        return searchIndex;
+      };
+
+      const renderResults = (items: SearchEntry[], query: string) => {
+        if (!searchResults) return;
+        selectedIndex = items.length > 0 ? 0 : -1;
+        if (!query.trim()) {
+          searchResults.innerHTML =
+            '<div class="search-empty">Type to search guides, modules, CLI commands, and functions.</div>';
+          return;
+        }
+        if (items.length === 0) {
+          searchResults.innerHTML = `<div class="search-empty">No results for "${query.replace(/</g, "&lt;")}"</div>`;
+          return;
+        }
+        searchResults.innerHTML = items
+          .slice(0, 10)
+          .map(
+            (item, idx) => `
+              <a href="/docs/${item.slug}" class="search-result-item ${idx === 0 ? "is-selected" : ""}">
+                <span class="search-result-section">${item.section}</span>
+                <span class="search-result-title">${item.title}</span>
+                <span class="search-result-desc">${item.description}</span>
+              </a>
+            `,
+          )
+          .join("");
+      };
+
+      const openSearch = async () => {
+        setSidebarOpen(false);
+        searchBackdrop?.setAttribute("data-open", "true");
+        searchInput?.focus();
+        await loadIndex();
+      };
+
+      const closeSearch = () => {
+        searchBackdrop?.setAttribute("data-open", "false");
+      };
+
+      document.querySelectorAll("[data-open-search]").forEach((btn) => {
+        btn.addEventListener("click", openSearch);
+      });
+
+      searchBackdrop?.addEventListener("click", (e) => {
+        if (e.target === searchBackdrop) closeSearch();
+      });
+
+      searchInput?.addEventListener("input", async () => {
+        const q = searchInput.value.trim().toLowerCase();
+        const idx = await loadIndex();
+        if (!q) {
+          renderResults([], "");
+          return;
+        }
+        const matches = idx.filter(
+          (entry) =>
+            entry.title.toLowerCase().includes(q) ||
+            entry.section.toLowerCase().includes(q) ||
+            entry.description.toLowerCase().includes(q) ||
+            entry.headings.some((h) => h.toLowerCase().includes(q)) ||
+            entry.excerpt.toLowerCase().includes(q),
+        );
+        renderResults(matches, searchInput.value);
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+          e.preventDefault();
+          const isOpen = searchBackdrop?.getAttribute("data-open") === "true";
+          if (isOpen) closeSearch();
+          else void openSearch();
+          return;
+        }
+
+        if (searchBackdrop?.getAttribute("data-open") === "true") {
+          const items = Array.from(
+            searchResults?.querySelectorAll(".search-result-item") ?? [],
+          );
+          if (e.key === "Escape") {
+            closeSearch();
+          } else if (e.key === "ArrowDown" && items.length > 0) {
+            e.preventDefault();
+            selectedIndex = (selectedIndex + 1) % items.length;
+            items.forEach((el, i) =>
+              el.classList.toggle("is-selected", i === selectedIndex),
+            );
+          } else if (e.key === "ArrowUp" && items.length > 0) {
+            e.preventDefault();
+            selectedIndex = (selectedIndex - 1 + items.length) % items.length;
+            items.forEach((el, i) =>
+              el.classList.toggle("is-selected", i === selectedIndex),
+            );
+          } else if (
+            e.key === "Enter" &&
+            selectedIndex >= 0 &&
+            items[selectedIndex]
+          ) {
+            e.preventDefault();
+            (items[selectedIndex] as HTMLAnchorElement).click();
+          }
+        }
+      });
+    </script>
+  </body>
+</html>

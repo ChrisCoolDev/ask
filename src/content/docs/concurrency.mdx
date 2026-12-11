@@ -1,0 +1,186 @@
+---
+title: Concurrency & STM
+section: Digging Deeper
+description: Harness GHC green threads, MonadUnliftIO, async fan-out, Software Transactional Memory (STM), bounded concurrency semaphores, and thread-safe database handles in Ask.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+One of Haskell's standout strengths for web backends is its lightweight concurrency runtime. When Warp serves an Ask application, every incoming HTTP request runs on its own GHC green thread (starting at roughly 1 to 2 KiB of stack memory and multiplexed across all CPU cores by GHC's M:N scheduler).
+
+Unlike single-threaded event loops where CPU-heavy serialization blocks sibling connections, or per-request PHP-FPM workers that cannot share in-memory state across requests, an Ask process can execute concurrent I/O fan-outs, share lock-free transactional memory (`STM`), enforce backpressure with bounded channels, and supervise long-running background tasks inside the exact same binary.
+
+## Lifting Concurrency into `AskM` with `MonadUnliftIO`
+
+Because `AskM env a` is a `newtype` over `ReaderT env IO a`, it has a lawful `MonadUnliftIO` instance exporting `withRunInIO`:
+
+```haskell
+withRunInIO :: ((forall a. AskM env a -> IO a) -> IO b) -> AskM env b
+```
+
+This lets you compose any standard `IO` concurrency combinator (`concurrently`, `mapConcurrently`, `race`, `withAsync`, `timeout`) directly inside an `AppHandler` while retaining full access to `resolve`, `logInfo`, and `withDb`.
+
+### Parallel Fan-Out with `concurrently`
+
+When a dashboard or aggregation endpoint needs data from multiple independent services or external HTTP APIs, run them in parallel with `Control.Concurrent.Async.concurrently`:
+
+```haskell
+import Ask
+import Control.Concurrent.Async (concurrently)
+
+dashboard :: AppHandler
+dashboard req = do
+  claims <- requireAttribute @JwtClaims req
+  (profile, recentOrders) <- withRunInIO $ \runInIO ->
+    concurrently
+      (runInIO (resolve @ProfileService >>= \s -> liftIO (s.getProfile claims.subject)))
+      (runInIO (resolve @OrderService   >>= \s -> liftIO (s.recentForUser claims.subject 10)))
+  ok (object ["profile" .= profile, "recent_orders" .= recentOrders])
+```
+
+`concurrently` is **structured concurrency**: if either child thread throws an exception (for example `abortNotFound` or a network timeout), `concurrently` automatically cancels the sibling thread and waits for its cleanup before propagating the exception. You never leak orphaned background threads.
+
+### Racing Upstream Calls and Enforcing Sub-Request Timeouts
+
+Use `System.Timeout.timeout` (in microseconds) to cap slow external calls without stalling your entire Warp handler up to `REQUEST_TIMEOUT_SECONDS`:
+
+```haskell
+import System.Timeout (timeout)
+
+fetchPricingWithTimeout :: PricingClient -> Text -> App PricingQuote
+fetchPricingWithTimeout client sku = do
+  mQuote <- liftIO (timeout 1_500_000 (client.fetchLiveQuote sku)) -- 1.5s budget
+  case mQuote of
+    Just quote -> pure quote
+    Nothing -> do
+      logWarnFields "Live pricing timed out, returning cached fallback" [("sku", toJSON sku)]
+      fallbackSvc <- resolve @PricingFallbackService
+      liftIO (fallbackSvc.defaultQuote sku)
+```
+
+### Bounding Fan-Out Concurrency with `QSem`
+
+When processing a batch of 200 items inside a single request (such as enriching 200 URLs or fetching metadata from an upstream API), running unrestricted `mapConcurrently` can overwhelm your database pool or trigger upstream rate limits. Combine `Control.Concurrent.QSem` with `bracket_` to cap concurrency to a fixed number of slots (for example 8 concurrent workers):
+
+```haskell
+import Control.Concurrent.Async (mapConcurrently)
+import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
+import Control.Exception (bracket_)
+
+mapConcurrentlyBounded :: Int -> (a -> IO b) -> [a] -> IO [b]
+mapConcurrentlyBounded maxWorkers action items = do
+  sem <- newQSem (max 1 maxWorkers)
+  mapConcurrently (\x -> bracket_ (waitQSem sem) (signalQSem sem) (action x)) items
+```
+
+## Shared In-Memory State with Software Transactional Memory (`STM`)
+
+In imperative languages, sharing mutable state across threads requires locks (`Mutex`, `RwLock`) where acquiring two locks in inconsistent order risks deadlocks. Haskell solves this with **Software Transactional Memory (STM)** (`Control.Concurrent.STM`): you read and update multiple `TVar`s inside an `STM` block and commit them atomically via `atomically`. If another thread modifies one of those `TVar`s concurrently, GHC retries the transaction automatically without deadlocks.
+
+Ask itself relies on STM inside `newRateLimitMiddleware` (`TVar (Map Text (Int, Word64))`). You can build your own concurrent Handles (caches, circuit breakers, feature flag registries, metrics counters) using the exact same pattern:
+
+### Example: Thread-Safe Circuit Breaker Handle with STM
+
+```haskell
+module MyApi.Services.CircuitBreaker
+  ( CircuitState (..)
+  , CircuitBreaker (..)
+  , newCircuitBreaker
+  ) where
+
+import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, writeTVar)
+import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO, try)
+import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
+
+data CircuitState
+  = Closed !Int
+  | Open !Word64
+  deriving stock (Eq, Show)
+
+data CircuitBreaker = CircuitBreaker
+  { runProtected :: forall a. IO a -> IO (Either Text a)
+  }
+
+newCircuitBreaker :: Int -> Word64 -> IO CircuitBreaker
+newCircuitBreaker failureThreshold cooldownNs = do
+  stateVar <- newTVarIO (Closed 0)
+  pure
+    CircuitBreaker
+      { runProtected = \action -> do
+          now <- getMonotonicTimeNSec
+          allowed <- atomically $ do
+            st <- readTVar stateVar
+            case st of
+              Open untilNs
+                | now < untilNs -> pure False
+                | otherwise -> do
+                    writeTVar stateVar (Closed 0)
+                    pure True
+              Closed _ -> pure True
+          if not allowed
+            then pure (Left "Upstream circuit breaker is open")
+            else do
+              res <- try @SomeException action
+              case res of
+                Right val -> do
+                  atomically (writeTVar stateVar (Closed 0))
+                  pure (Right val)
+                Left ex -> case fromException @SomeAsyncException ex of
+                  Just _ -> throwIO ex
+                  Nothing -> do
+                    failNow <- getMonotonicTimeNSec
+                    atomically $ do
+                      st <- readTVar stateVar
+                      case st of
+                        Closed n
+                          | n + 1 >= failureThreshold ->
+                              writeTVar stateVar (Open (failNow + cooldownNs))
+                          | otherwise ->
+                              writeTVar stateVar (Closed (n + 1))
+                        Open _ -> pure ()
+                    pure (Left "Upstream call failed")
+      }
+```
+
+### STM Performance Guidelines
+
+- **Keep `STM` transactions small and fast**: Never run long `O(N)` scans inside `atomically` if thousands of threads contend on the same `TVar`, or retry rates will climb. Use `Map.Strict` or sharded `Vector (TVar ...)` buckets under extreme write contention.
+- **Use `readTVarIO` for single-variable reads**: `readTVarIO` reads a `TVar` without allocating an STM transaction log, making read-heavy lookups practically free.
+- **Never perform `IO` inside `STM`**: GHC enforces this statically at compile time so retried transactions can never duplicate side effects.
+
+## Thread Safety Across Ask Internals
+
+Knowing how Ask's built-in components behave across concurrent threads prevents subtle production bugs.
+
+### Database Connections and Per-Thread `TxRegistry`
+
+Both `ask-db-sqlite` (WAL reader pool + serialized writer `MVar`) and `ask-db-postgres` (`resource-pool` over `libpq`) are fully thread-safe across concurrent Warp requests.
+
+However, active database transactions are tracked **per `ThreadId`** in `TxRegistry`:
+
+- **Same thread**: Nested calls to `withDbConnection` or `withDbTransaction` on the same thread reuse the active transaction connection and automatically wrap nested transactions in SQL `SAVEPOINT`s.
+- **Child threads (`async` / `forkIO`)**: A forked child thread has a distinct `ThreadId` and will **not** inherit the parent thread's active transaction. Never split writes belonging to a single atomic database transaction across `concurrently`! Keep all writes of one transaction on one thread, and reserve `concurrently` for independent reads or outbound HTTP calls.
+
+### `Logger` (`fast-logger`) and `Container`
+
+- `Container` is completely immutable after boot, requiring zero locks for concurrent `resolve` calls across all Warp threads.
+- `Logger` (`withFastLogger`) uses `fast-logger`'s per-capability buffers so concurrent requests emit structured logs without blocking each other.
+
+### Asynchronous Exception Discipline
+
+GHC uses asynchronous exceptions (`SomeAsyncException`, including `ThreadKilled`, `AsyncCancelled`, and Warp's `REQUEST_TIMEOUT_SECONDS` timer) to cancel stalled work cleanly. Every Ask boundary (`toWaiApplicationWith`, `corsMiddleware`, `requestLoggerMiddleware`, `withDbTransaction`) checks `fromException @SomeAsyncException` and rethrows async exceptions immediately.
+
+Always follow the same discipline in custom middlewares, circuit breakers, and background loops: never catch and swallow `SomeAsyncException`, and always pair resource acquisition with `bracket` or `finally`.
+
+## Tuning GHC's Multi-Threaded Runtime (`+RTS`)
+
+Projects scaffolded with `ask new` compile executables with `-threaded -rtsopts "-with-rtsopts=-N -qg"`:
+
+- **`-N`** matches GHC's capabilities to available CPU cores. Inside containers with strict CPU quotas (such as 2 vCPUs on a 32-core host), pass `+RTS -N2 -qg -RTS` explicitly so GHC does not oversubscribe throttled cores.
+- **`-qg`** disables parallel garbage collection synchronization across capabilities, keeping Warp p99 response latencies tight under high concurrency.
+
+<Callout variant="tip">
+  Need to offload slow work like sending emails, processing webhooks, or generating PDFs out of the HTTP request path completely? Continue to [Background Queues](/docs/queues) to build a supervised `TBQueue` worker pool with graceful shutdown.
+</Callout>

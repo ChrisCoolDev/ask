@@ -1,0 +1,238 @@
+---
+title: Requests
+section: The Basics
+description: Inspect incoming HTTP requests, parse typed route and query parameters with FromParam, read headers and Bearer tokens, decode validated JSON, stream uploads, and use RequestAttributes.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Ask's `Request` record (`Ask.Http.Request`) presents an immutable, strongly typed view of every incoming HTTP request. Rather than forcing handlers to interact directly with low-level WAI byte chunks, raw query lists, or manual `ByteString` conversions, Ask normalizes HTTP metadata into a clean Haskell record while keeping body reading lazy and opt-in.
+
+```haskell
+data Request = Request
+  { method       :: !HttpMethod
+  , rawMethod    :: !BS.ByteString
+  , path         :: Text
+  , pathSegments :: ![Text]
+  , headers      :: ![(CI BS.ByteString, BS.ByteString)]
+  , queryParams  :: Map Text (Maybe Text)
+  , routeParams  :: !(Map Text Text)
+  , body         :: !BSL.ByteString
+  , bodySource   :: !(Maybe BodyStream)
+  , attributes   :: !RequestAttributes
+  }
+```
+
+## Inspecting Method, Path, and Segments
+
+Every incoming request provides four normalized routing properties:
+
+- **`req.method :: HttpMethod`**: Strongly typed HTTP verb (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `HEAD`). Convert to/from text or bytes with `methodToText`, `methodToByteString`, and `methodFromByteString`.
+- **`req.rawMethod :: BS.ByteString`**: The original ASCII verb bytes sent on the wire.
+- **`req.path :: Text`**: Leading-slash normalized URL path (for example `"/api/v1/books/42"`).
+- **`req.pathSegments :: [Text]`**: Non-empty decoded path segments (for example `["api", "v1", "books", "42"]`).
+
+## Route Parameters and `FromParam`
+
+Dynamic route segments (`:id`, `:slug`) and trailing wildcards (`*filepath`) captured by the Segment Trie router are stored in `req.routeParams` before your handler runs. Ask provides three accessors depending on how strict you want error handling to be:
+
+```haskell
+showBook :: AppHandler
+showBook req = do
+  -- 1. Recommended: parses Int64 or immediately aborts with 400 BAD_REQUEST
+  bookId <- requireParam @Int64 "id" req
+
+  -- 2. Pure typed parsing returning Either Text Int64
+  let parsedOrErr = param @Int64 "id" req
+
+  -- 3. Raw Text lookup returning Maybe Text
+  let mRawId = routeParam "id" req
+  ...
+```
+
+When `requireParam @Int64 "id" req` receives `/api/v1/books/not-a-number`, Ask automatically aborts with HTTP `400 BAD_REQUEST` and a clear error message, saving you from writing manual `readMaybe` boilerplate on every endpoint.
+
+### Implementing Custom `FromParam` Instances
+
+Both `param`, `requireParam`, and `queryParamAs` delegate parsing to the `FromParam` typeclass:
+
+```haskell
+class FromParam a where
+  parseParam :: Text -> Either Text a
+```
+
+Out of the box, Ask provides `FromParam` instances for `Text`, `String`, `Int`, `Int64`, `Integer`, and `Bool` (accepting `"true"`, `"1"`, `"false"`, `"0"` case-insensitively). You can define instances for your own domain types (such as enums, slugs, or UUIDs) so invalid URL or query parameters fail immediately with `400`:
+
+```haskell
+data BookSort
+  = SortNewest
+  | SortOldest
+  | SortTitle
+  deriving stock (Eq, Show)
+
+instance FromParam BookSort where
+  parseParam raw = case T.toLower (T.strip raw) of
+    "newest" -> Right SortNewest
+    "oldest" -> Right SortOldest
+    "title"  -> Right SortTitle
+    other    -> Left ("invalid sort option: " <> other <> " (expected newest, oldest, or title)")
+```
+
+## Query String Parameters
+
+URL query parameters (for example `/api/v1/books?published=true&sort=newest&search=haskell&featured`) are parsed into `req.queryParams :: Map Text (Maybe Text)`.
+
+### Raw String Lookups (`queryParam`)
+
+`queryParam :: Text -> Request -> Maybe Text` distinguishes three states cleanly:
+
+- Key absent (`?sort=newest`): `queryParam "featured" req` returns `Nothing`.
+- Key present without `=` (`?featured`): `queryParam "featured" req` returns `Just ""`.
+- Key present with value (`?search=haskell`): `queryParam "search" req` returns `Just "haskell"`.
+
+### Typed Query Lookups (`queryParamAs`)
+
+`queryParamAs :: FromParam a => Text -> Request -> Either Text (Maybe a)` parses optional typed query parameters safely:
+
+- Returns `Right Nothing` if the key is omitted.
+- Returns `Right (Just val)` if the key is present and parses cleanly.
+- Returns `Left errMsg` if the key is present with an unparseable value.
+
+```haskell
+index :: AppHandler
+index req = do
+  mPublished <- case queryParamAs @Bool "published" req of
+    Left err -> abortBadRequest err
+    Right v  -> pure v
+
+  mSort <- case queryParamAs @BookSort "sort" req of
+    Left err -> abortBadRequest err
+    Right v  -> pure v
+
+  let mSearch = queryParam "search" req
+  pageReq <- pageRequest req
+
+  svc <- resolve @BookService
+  liftIO (svc.searchBooks mPublished mSort mSearch pageReq) >>= ok
+```
+
+### Pagination Parameters (`pageRequest` and `pageRequestWith`)
+
+To parse `?page=2&per_page=25` with automatic bounds clamping (default 15 items per page, max 100 items per page), call `pageRequest req` or `pageRequestWith customPaginationConfig req`. See [Pagination](/docs/pagination) for full details.
+
+## Reading Headers and Bearer Tokens
+
+### Case-Insensitive Header Lookup (`header`)
+
+`header :: CI BS.ByteString -> Request -> Maybe Text` matches HTTP header names case-insensitively and decodes the value leniently as UTF-8 `Text`:
+
+```haskell
+let mUserAgent    = header "User-Agent" req
+    mAccept       = header "Accept" req
+    mForwardedFor = header "X-Forwarded-For" req
+    mIdempotency  = header "Idempotency-Key" req
+```
+
+When you need raw unmodified bytes (such as verifying an HMAC webhook signature header without UTF-8 leniency), inspect `lookup "X-Hub-Signature-256" req.headers` directly.
+
+### Extracting Bearer Tokens (`bearerToken`)
+
+`bearerToken :: Request -> Maybe Text` extracts the credential from `Authorization: Bearer <token>`:
+
+- Matches the `"Bearer "` prefix case-insensitively (`"bearer ..."`, `"BEARER ..."`).
+- Strips surrounding whitespace around the token.
+- Returns `Nothing` if the `Authorization` header is missing, uses another scheme (such as `Basic`), or contains only whitespace after `"Bearer "`.
+
+## Reading and Decoding Request Bodies
+
+### Lazy Body Initialization
+
+When `fromWaiRequestLazyWith` converts an incoming `Wai.Request` into an Ask `Request`, it intentionally avoids buffering the request body upfront:
+
+- For `GET` and `HEAD` requests with `KnownLength 0`, `req.bodySource` is `Nothing`.
+- For requests with a body, `req.bodySource` holds a lightweight `BodyStream` pointing to Warp's chunk reader, the configured `maxBodyBytes` limit, and an `IORef` cache (`consumedRef`).
+
+Because body reading is lazy, unauthenticated requests rejected by `jwtAuthMiddleware` (`401`) or throttled by `newRateLimitMiddleware` (`429`) never allocate megabytes of request payload in memory.
+
+### Decoding JSON (`jsonBody`)
+
+`jsonBody :: FromJSON a => Request -> AskM env a` reads the request body up to `ServerConfig.maxBodyBytes` (default 1 MiB) and decodes it via `Aeson.eitherDecode`:
+
+- Exceeding `maxBodyBytes` immediately aborts with `413 PAYLOAD_TOO_LARGE`.
+- Malformed JSON syntax or missing required fields aborts with `400 BAD_REQUEST` and an actionable diagnostic message.
+
+### Decoding and Validating in One Step (`validatedJsonBody`)
+
+For `POST`, `PUT`, and `PATCH` handlers, prefer `validatedJsonBody`, which composes `jsonBody` with `validateOrAbort`:
+
+```haskell
+store :: AppHandler
+store req = do
+  payload <- validatedJsonBody validateCreateBook req
+  svc     <- resolve @BookService
+  book    <- liftIO (svc.createBook payload)
+  created book
+```
+
+Invalid JSON syntax returns `400 BAD_REQUEST`; valid JSON that violates domain validation rules returns `422 UNPROCESSABLE_ENTITY` with every failing field accumulated under `"details"`.
+
+### Bounded Raw Body Reads (`readBody` and `readBodyWithLimit`)
+
+When handling webhooks (where you must verify an HMAC signature against the exact raw bytes before decoding JSON) or custom content types, use `readBody :: Request -> AskM env BSL.ByteString` or `readBodyWithLimit :: Int -> Request -> AskM env BSL.ByteString`:
+
+```haskell
+webhook :: AppHandler
+webhook req = do
+  rawBytes <- readBodyWithLimit (256 * 1024) req
+  verifyHmacSignature req rawBytes
+  -- Safe to call jsonBody afterward: readBody cached rawBytes inside BodyStream.consumedRef!
+  event <- jsonBody @WebhookEvent req
+  ...
+```
+
+Because `readBody` and `readBodyWithLimit` cache the materialized `BSL.ByteString` inside `BodyStream.consumedRef`, calling `readBody` followed by `jsonBody` on the same `Request` works cleanly without losing the body stream.
+
+### Constant-Memory Upload Streaming (`streamBody`, `streamBodyWithLimit`, `saveBodyToFile`)
+
+For large file uploads, binary imports, or NDJSON ingestion where buffering the payload in RAM would cause memory spikes, stream chunks directly from Warp in `O(1)` memory:
+
+- `streamBody :: Request -> (BS.ByteString -> IO ()) -> AskM env Int64` enforces `ServerConfig.maxBodyBytes`.
+- `streamBodyWithLimit :: Maybe Int64 -> Request -> (BS.ByteString -> IO ()) -> AskM env Int64` enforces a custom byte ceiling (or `Nothing` for unbounded streaming).
+- `saveBodyToFile :: Maybe Int64 -> FilePath -> Request -> AskM env Int64` streams chunks straight to disk inside `withBinaryFile`, returning total bytes written and automatically closing the file handle if the upload exceeds the limit.
+
+<Callout variant="warning">
+  Once a handler consumes a request via `streamBody`, `streamBodyWithLimit`, or `saveBodyToFile`, the body stream is marked consumed and cannot be re-read later by `readBody` or `jsonBody` (calling them again returns an empty body). Always verify authentication and headers before streaming the body.
+</Callout>
+
+## Typed Per-Request State (`RequestAttributes`)
+
+Every `Request` carries `req.attributes :: RequestAttributes` (a `TypeRep`-indexed map) for passing typed context from middlewares to controllers:
+
+- `withAttribute :: Typeable a => a -> Request -> Request`: Attaches or replaces a typed value on the request.
+- `attribute :: Typeable a => Request -> Maybe a`: Looks up a typed value purely.
+- `requireAttribute :: Typeable a => Request -> AskM env a`: Retrieves the value or aborts with `401 UNAUTHORIZED`.
+- `deleteAttribute :: Typeable a => Request -> Request`: Removes an attribute from the request.
+
+```haskell
+profile :: AppHandler
+profile req = do
+  claims <- requireAttribute @JwtClaims req
+  ok (object ["subject" .= claims.subject, "claims" .= claims.custom])
+```
+
+See [Request Context](/docs/context) for advanced patterns using `RequestAttributes`.
+
+## Constructing Synthetic Requests in Unit Tests
+
+When testing custom helpers, middlewares, or validators without spinning up WAI, build synthetic requests with `emptyRequest :: HttpMethod -> Text -> Request`:
+
+```haskell
+let req =
+      withAttribute (RequestId "test-1")
+        (emptyRequest GET "/api/v1/books/42")
+          { headers = [("Authorization", "Bearer secret-token")]
+          , queryParams = Map.fromList [("published", Just "true")]
+          , routeParams = Map.fromList [("id", "42")]
+          }
+```

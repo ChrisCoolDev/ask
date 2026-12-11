@@ -1,0 +1,194 @@
+---
+title: Caching
+section: Digging Deeper
+description: Build a lock-free STM TTL CacheHandle, decorate repositories with cache-aside invalidation, and serve HTTP Cache-Control and ETag headers.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Some database queries or external API calls are expensive to compute repeatedly yet change infrequently, such as public catalog listings, feature flags, pricing tables, or user permission snapshots. Because Ask runs on a persistent multi-threaded GHC process rather than a tear-down-per-request PHP worker, an in-process **Software Transactional Memory (STM)** cache gives you sub-microsecond read latency with zero network hops.
+
+Following Ask's Handle pattern, you can define a clean `CacheHandle` interface backed by STM (`Control.Concurrent.STM`) for single-node speed (or later swap in a Redis-backed constructor for multi-replica clusters) without changing a single line of your services or controllers.
+
+## Building an STM TTL `CacheHandle`
+
+Using `stm` and `GHC.Clock.getMonotonicTimeNSec` (the exact same monotonic clock mechanism Ask uses inside `newRateLimitMiddleware` and `requestLoggerMiddleware`), you can build a thread-safe TTL cache with automatic lazy expiration and bounded pruning:
+
+```haskell
+module MyApi.Services.Cache
+  ( CacheHandle (..)
+  , newStmCache
+  , mkNoopCache
+  , remember
+  ) where
+
+import Control.Concurrent.STM (atomically, newTVarIO, readTVar, writeTVar)
+import Data.ByteString.Lazy qualified as BSL
+import Data.Aeson (FromJSON, ToJSON, decode, encode)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
+
+data CacheEntry = CacheEntry
+  { payload   :: !BSL.ByteString
+  , expiresNs :: !Word64
+  }
+
+data CacheHandle = CacheHandle
+  { getRaw      :: Text -> IO (Maybe BSL.ByteString)
+  , putRaw      :: Text -> Int -> BSL.ByteString -> IO ()
+  , deleteKey   :: Text -> IO ()
+  , deletePref  :: Text -> IO ()
+  }
+
+newStmCache :: Int -> IO CacheHandle
+newStmCache maxEntries = do
+  storeRef <- newTVarIO (Map.empty :: Map Text CacheEntry)
+  pure
+    CacheHandle
+      { getRaw = \key -> do
+          nowNs <- getMonotonicTimeNSec
+          atomically $ do
+            m <- readTVar storeRef
+            case Map.lookup key m of
+              Nothing -> pure Nothing
+              Just entry
+                | nowNs >= entry.expiresNs -> do
+                    writeTVar storeRef (Map.delete key m)
+                    pure Nothing
+                | otherwise -> pure (Just entry.payload)
+      , putRaw = \key ttlSecs val -> do
+          nowNs <- getMonotonicTimeNSec
+          let expNs = nowNs + fromIntegral (max 1 ttlSecs) * 1_000_000_000
+          atomically $ do
+            m0 <- readTVar storeRef
+            let m1 =
+                  if Map.size m0 >= max 1 maxEntries
+                    then Map.filter (\e -> nowNs < e.expiresNs) m0
+                    else m0
+            writeTVar storeRef (Map.insert key (CacheEntry val expNs) m1)
+      , deleteKey = \key -> atomically $ do
+          m <- readTVar storeRef
+          writeTVar storeRef (Map.delete key m)
+      , deletePref = \prefix -> atomically $ do
+          m <- readTVar storeRef
+          writeTVar storeRef (Map.filterWithKey (\k _ -> not (prefix `T.isPrefixOf` k)) m)
+      }
+
+mkNoopCache :: CacheHandle
+mkNoopCache =
+  CacheHandle
+    { getRaw     = \_ -> pure Nothing
+    , putRaw     = \_ _ _ -> pure ()
+    , deleteKey  = \_ -> pure ()
+    , deletePref = \_ -> pure ()
+    }
+
+-- | Cache-aside helper: returns cached JSON value or computes, stores, and returns it.
+remember :: (ToJSON a, FromJSON a) => CacheHandle -> Text -> Int -> IO a -> IO a
+remember cache key ttlSecs compute = do
+  mHit <- cache.getRaw key
+  case mHit >>= decode of
+    Just val -> pure val
+    Nothing -> do
+      fresh <- compute
+      cache.putRaw key ttlSecs (encode fresh)
+      pure fresh
+```
+
+Register the cache once in `ContainerBuilder` (or a dedicated `ServiceProvider`):
+
+```haskell
+registerCache :: ContainerBuilder ()
+registerCache = do
+  cfg <- resolveIn @Config
+  let maxSize = either (const 2048) id (getIntOr "CACHE_MAX_ENTRIES" 2048 cfg)
+  cache <- liftIO (newStmCache maxSize)
+  singleton cache
+```
+
+## Cache-Aside Repository Decoration
+
+Because Ask repositories are plain Handle records, you can add caching without modifying a single SQL query inside `mkSqlBookRepository`. Simply write a decorator function `withBookCache :: CacheHandle -> BookRepository -> BookRepository`:
+
+```haskell
+withBookCache :: CacheHandle -> BookRepository -> BookRepository
+withBookCache cache inner =
+  inner
+    { findById = \bid ->
+        remember cache ("book:" <> T.pack (show bid)) 300 (inner.findById bid)
+    , create = \title aid -> do
+        book <- inner.create title aid
+        cache.deletePref "books:list:"
+        pure book
+    , update = \bid mTitle mPub -> do
+        mUpdated <- inner.update bid mTitle mPub
+        cache.deleteKey ("book:" <> T.pack (show bid))
+        cache.deletePref "books:list:"
+        pure mUpdated
+    , deleteById = \bid -> do
+        deleted <- inner.deleteById bid
+        cache.deleteKey ("book:" <> T.pack (show bid))
+        cache.deletePref "books:list:"
+        pure deleted
+    }
+```
+
+In `registerBookService`, wrap the SQL repository transparently: `let repo = withBookCache cache (mkSqlBookRepository db)`. Neither `BookService` nor `BookController` needs to know whether caching is active, and unit tests can pass `mkNoopCache` or bypass the decorator completely.
+
+## HTTP-Level Caching (`Cache-Control` and `ETag`)
+
+Server-side caching reduces database load, while HTTP response caching allows browsers and CDNs to skip transferring unchanged payloads altogether.
+
+### Public and Private `Cache-Control` Headers
+
+Attach `Cache-Control` using `withHeader`:
+
+```haskell
+catalogIndex :: AppHandler
+catalogIndex _req = do
+  svc   <- resolve @CatalogService
+  items <- liftIO svc.listPublicItems
+  res   <- ok items
+  pure (withHeader "Cache-Control" "public, max-age=60, stale-while-revalidate=30" res)
+```
+
+For user-specific authenticated endpoints, always use `private, no-store` (or `private, max-age=30`) so shared proxies and CDNs never serve one user's response to another caller.
+
+### Conditional Requests with `ETag` and `304 Not Modified`
+
+Compute a strong `ETag` from the serialized payload (using SHA-256 via `crypton`) and compare it against the incoming `If-None-Match` request header:
+
+```haskell
+import Crypto.Hash (Digest, SHA256, hash)
+import Data.ByteArray.Encoding (Base (Base16), convertToBase)
+import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BSL
+import Data.Text.Encoding qualified as TE
+
+etagMiddleware :: AppMiddleware
+etagMiddleware next req = do
+  res <- next req
+  case (req.method, res.status, res.streamBody) of
+    (GET, 200, Just (StreamChunks _)) -> pure res
+    (GET, 200, Just (StreamFile _ _)) -> pure res
+    (GET, 200, _) ->
+      let digest = hash (BSL.toStrict res.body) :: Digest SHA256
+          tag    = "\"" <> convertToBase Base16 digest <> "\""
+       in case header "If-None-Match" req of
+            Just clientTag | TE.encodeUtf8 (T.strip clientTag) == tag ->
+              pure (withHeader "ETag" tag (emptyResponse 304))
+            _ ->
+              pure (withHeader "ETag" tag res)
+    _ -> pure res
+```
+
+Notice why the pattern match explicitly bypasses `StreamChunks _` and `StreamFile _ _`: `jsonResponse` and `textResponse` populate `streamBody = Just (StreamBuilder enc)` alongside a lazy `body` so Warp can stream the Aeson builder directly. Hashing `res.body` works transparently for buffered and builder-backed responses while leaving chunked streams, SSE feeds, and zero-copy file downloads completely untouched.
+
+<Callout variant="note">
+  Like `newRateLimitMiddleware`, an STM `TVar` cache lives in process memory. For multi-replica horizontal deployments where writes on Replica A must immediately invalidate reads on Replica B, keep TTLs short or back your `CacheHandle` with Redis (`hedis`) while keeping the exact same `CacheHandle` interface.
+</Callout>

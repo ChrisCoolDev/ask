@@ -1,0 +1,195 @@
+---
+title: Directory Structure
+section: Getting Started
+description: A thorough walkthrough of every directory, file, layer boundary, and auto-wiring convention in a default Ask application.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+The default Ask application directory structure is designed to provide a clean, predictable starting point for both small microservices and large multi-domain backends. Ask does not impose rigid folder rules at the compiler level, because Cabal can compile any valid module hierarchy you place inside `src/`. However, adopting the standard layout makes every Ask codebase immediately familiar to new contributors and enables `ask-cli` generators (`ask make:resource`, `ask make:controller`, `ask sync`) to scaffold and wire code automatically.
+
+Throughout this walkthrough, we use a project scaffolded with `ask new books-api`, which derives the PascalCase Haskell root namespace `BooksApi`. Whenever you generate your own project (for example `ask new billing-service` or `ask new my-api --namespace CoreApi`), replace `BooksApi` with your project's root namespace.
+
+## The Root Directory
+
+### The `app` Directory
+
+The `app` directory contains `Main.hs`, which serves as the sole entry point for your compiled server executable. By convention, `app/Main.hs` remains intentionally tiny and delegates immediately to `Ask.runApp`:
+
+```haskell
+module Main (main) where
+
+import Ask (runApp)
+import BooksApi.App (app)
+
+main :: IO ()
+main = runApp app
+```
+
+Placing all real application modules inside the `library` stanza under `src/` and keeping `app/Main.hs` as a thin wrapper is a foundational Haskell project pattern. It ensures that your test suite under `test/` can import `BooksApi.App`, controllers, services, repositories, and domain types directly without recompiling modules twice or duplicating source directories across Cabal stanzas.
+
+`runApp` also inspects command-line flags before booting the server: passing `--routes` to your compiled binary prints the full compiled route table and exits cleanly without opening database connections or binding a TCP port.
+
+### The `migrations` Directory
+
+The `migrations` directory stores your versioned `.sql` database migration files. Whenever your application boots with a configured database opener (`useDatabase`) and auto-migrations enabled (the default), Ask scans this directory, sorts all `.sql` files lexicographically by filename, and executes every migration version not yet recorded in the `ask_migrations` table.
+
+Files created by `ask make:migration` or `ask make:resource` receive a 14-digit UTC timestamp prefix (for example `20261210120000_create_books_table.sql`) so concurrent branches do not collide on sequence numbers. Each file separates forward and rollback SQL with `-- +ask Up` and `-- +ask Down` comments. If you prefer keeping migrations elsewhere (such as `database/migrations`), call `useMigrationsDir "database/migrations"` in `App.hs`.
+
+### The `src` Directory
+
+The `src` directory holds your entire application library, grouped under your project's root namespace folder (`src/BooksApi/`). Every file path inside `src/` corresponds strictly to its Haskell module name: `src/BooksApi/Services/BookService.hs` declares `module BooksApi.Services.BookService`.
+
+Separating `src/BooksApi/` into `Domain`, `Repositories`, `Services`, `Controllers`, `Providers`, and `Routes` enforces a strict one-way dependency flow: controllers depend on services and domain types, services depend on repositories and domain types, repositories depend on domain types and `DbHandle`, and domain types depend on nothing else in your application.
+
+### The `test` Directory
+
+While `ask new` keeps the initial repository lean, adding a `test` directory paired with a `test-suite` stanza in your `.cabal` file is where your Hspec unit, HTTP integration, database, and property-based test suites reside. By convention:
+
+- `test/Spec.hs` serves as the Hspec runner entry point (or uses `hspec-discover`).
+- `test/Services/*Spec.hs` tests business logic directly against `mkInMemory*Repository` and `mkMemoryLogger` in milliseconds.
+- `test/Http/*Spec.hs` boots your real `BooksApi.App.app` via `withBootedAppWith` against `sqliteInMemory` and dispatches requests through `Network.Wai.Test`.
+
+### The `<project-name>.cabal` File
+
+Your package manifest (`books-api.cabal`) defines three stanzas that control how GHC builds your project:
+
+1. **`common warnings`**: Enables `GHC2021`, `-Wall`, and modern language extensions (`OverloadedStrings`, `OverloadedRecordDot`, `DuplicateRecordFields`, `DerivingStrategies`) once for every target in your package.
+2. **`library`**: Points `hs-source-dirs` at `src`, lists all `exposed-modules`, and declares `build-depends` (`ask`, `ask-db-sqlite` or `ask-db-postgres`, `aeson`, `text`, etc.). You rarely need to edit `exposed-modules` by hand because `ask sync`, `ask dev`, `ask build`, `ask routes`, and `ask make:*` keep it synchronized automatically from `src/**/*.hs`.
+3. **`executable <project-name>`**: Points at `app/Main.hs`, depends on your own `library` plus `ask`, and applies Warp's recommended multi-threaded runtime flags (`-threaded -rtsopts "-with-rtsopts=-N -qg"`).
+
+### The `cabal.project` File
+
+The `cabal.project` file declares `packages: .` at the root of your repository so Cabal resolves `ask` and its database drivers directly from Hackage. As your project matures, `cabal.project` is also where you can add workspace-level settings: splitting shared domain code into a second local package (`packages: . ./packages/shared-types`), pinning custom GHC compiler versions, or configuring `source-repository-package` stanzas for internal private libraries.
+
+### The `.env.example` and `.env` Files
+
+`.env.example` documents every environment variable your application reads (`APP_HOST`, `APP_PORT`, `APP_DEBUG`, `LOG_FORMAT`, `LOG_LEVEL`, and database settings such as `DB_PATH` or `DATABASE_URL` and `DB_POOL_SIZE`) and should always be committed to version control.
+
+When setting up a local development machine, copy `.env.example` to `.env` and fill in your local credentials. Ask loads `.env` automatically at boot via `loadConfig`, while guaranteeing that real process environment variables always override `.env` entries.
+
+### The `.gitignore` File
+
+The generated `.gitignore` excludes Cabal build artifacts (`dist-newstyle/`, `cabal.project.local*`), local secret configuration (`.env`), and local SQLite database files (`*.sqlite3`, `*.sqlite3-wal`, `*.sqlite3-shm`, `*.db`) so you never accidentally commit binaries, secrets, or local database state.
+
+## The Application Namespace Directory (`src/<Namespace>/`)
+
+Every module inside `src/BooksApi/` plays a well-defined architectural role. Below is a full tour of the top-level `App.hs` module and each subdirectory.
+
+### The `App.hs` Module
+
+`src/BooksApi/App.hs` is the declarative assembly hub of your entire application. It exports `app :: AskApp` constructed with `configureApp`:
+
+```haskell
+module BooksApi.App
+  ( app
+  ) where
+
+import Ask
+import Ask.Db.Sqlite (sqliteFromEnv)
+import BooksApi.Providers.AppServiceProvider (appProviders)
+import BooksApi.Routes.Api (apiRoutes)
+
+app :: AskApp
+app =
+  configureApp $ do
+    useAppName "books-api"
+    useDefaultPort 3000
+    useDatabase sqliteFromEnv
+    useMigrationsDir "migrations"
+    register appProviders
+    useRoutes apiRoutes
+```
+
+Keeping `App.hs` focused purely on wiring makes it trivial to inspect your application's entire configuration surface (server timeouts, body limits, middlewares, database driver, service providers, boot-time dependency checks, and routes) in one file. Even better, your HTTP integration tests can import `app` and selectively override `app { dbOpener = Just sqliteInMemory }` without duplicating any wiring.
+
+### The `Domain` Directory
+
+The `Domain` directory (`src/BooksApi/Domain/`) contains your core business entities, request payload DTOs, JSON serialization codecs (`ToJSON` and `FromJSON`), database row decoders (`FromSqlRow`), and applicative validators (`Validation ValidationErrors a`).
+
+Modules inside `Domain` must remain completely pure and free of `IO`. Because a `Book` record never holds a `DbHandle`, a `Logger`, or an HTTP `Request`, every layer in your codebase (repositories, services, controllers, serializers, and unit tests) can import `BooksApi.Domain.Book` safely without ever introducing circular module dependencies.
+
+As a domain grows, you may also place value objects (such as `Isbn`, `Money`, or `UserRole` sum types) and domain-specific error types inside `Domain` so invalid states become unrepresentable at compile time.
+
+### The `Repositories` Directory
+
+The `Repositories` directory (`src/BooksApi/Repositories/`) isolates all SQL and storage access behind Handle records. For each persistent entity, a repository module typically exports three things:
+
+1. **The Handle record** (for example `BookRepository`): Declares the exact persistence operations your services need (`listPaginated`, `findById`, `create`, `update`, `deleteById`) using domain types rather than raw `SqlRow`s.
+2. **The SQL constructor** (`mkSqlBookRepository :: DbHandle -> BookRepository`): Implements every operation using `Ask.Db.QueryBuilder` or parameterized `dbQuery` / `dbExecute` calls. Because `DbHandle` is dialect-aware, standard queries work across both SQLite and PostgreSQL.
+3. **The in-memory constructor** (`mkInMemoryBookRepository :: IO BookRepository`): Implements the exact same record using an `IORef (Map Int64 Book)` so your service unit tests execute in microseconds without opening SQLite or PostgreSQL.
+
+Keeping SQL queries inside `Repositories` guarantees that table names, column aliases, `RETURNING` differences, and join clauses never leak into your business logic or HTTP controllers.
+
+### The `Services` Directory
+
+The `Services` directory (`src/BooksApi/Services/`) contains your application's business rules, use cases, and transactional workflows. A service module defines a Handle record (such as `BookService`), a pure constructor accepting explicit collaborator Handles (`mkBookService :: Logger -> BookRepository -> BookService`), and a container registration helper (`registerBookService :: ContainerBuilder ()`).
+
+Services are responsible for:
+
+- Trimming and normalizing domain inputs after HTTP validation.
+- Enforcing cross-entity business invariants (for example verifying that an `Author` exists before creating a `Book`, or checking unique SKU rules).
+- Coordinating multi-repository writes inside a single `withDbTransaction` boundary.
+- Emitting structured operational logs via `writeLog` (`LogInfo`, `LogWarn`, `LogError`) with contextual fields.
+
+Services should never import `Ask.Http.Request` or `Ask.Http.Response`. By returning domain values, `Maybe`, `Either DomainError a`, or throwing `HttpError` only at agreed boundaries, the same service Handle can be invoked cleanly from HTTP controllers, background queue workers, or CLI commands.
+
+### The `Controllers` Directory
+
+The `Controllers` directory (`src/BooksApi/Controllers/`) defines the HTTP translation layer of your application. Each controller module exports `AppHandler` (`Request -> App Response`) functions and, for CRUD resources, a `resource :: AppResource` record built from `emptyResource`.
+
+By default, `ask new` scaffolds `HealthController.hs` serving `GET /api/v1/health`. Resource controllers scaffolded with `ask make:resource` follow a strict, minimal pattern:
+
+1. Extract and parse route parameters (`requireParam`), query parameters (`queryParamAs`), pagination parameters (`pageRequest`), or authenticated claims (`requireAttribute @JwtClaims`).
+2. Decode and validate JSON request payloads (`validatedJsonBody`).
+3. Resolve the required Service Handle from the IoC container (`resolve @BookService`).
+4. Invoke the service via `liftIO`, translate missing records into `404` (`orAbortNotFound`), and format the HTTP response (`ok`, `created`, `noContent`).
+
+Keeping controllers thin ensures that HTTP concerns (status codes, headers, JSON DTOs) never get entangled with SQL queries or business invariants.
+
+### The `Providers` Directory
+
+The `Providers` directory (`src/BooksApi/Providers/`) wires your dependency graph inside the IoC container. By default, `ask new` creates `AppServiceProvider.hs`, which exports `appProviders :: ContainerBuilder ()` and invokes each `register<Entity>Service` action in dependency order.
+
+When your application grows beyond a handful of resources, you can split `Providers/` into modular feature providers using `ServiceProvider` (`emptyProvider`):
+
+- `Providers/AuthServiceProvider.hs`: Reads `JWT_SECRET` from `Config`, registers `JwtConfig` and `AuthService`, and mounts `/api/v1/auth/*` routes.
+- `Providers/BillingServiceProvider.hs`: Registers `StripeClient`, `InvoiceRepository`, and `BillingService`, declares `requireDep @InvoiceRepository`, and mounts `/api/v1/invoices` routes.
+
+Registering these modular providers inside `App.hs` with `registerProviders [authProvider, billingProvider]` keeps every vertical feature self-contained.
+
+### The `Routes` Directory
+
+The `Routes` directory (`src/BooksApi/Routes/`) declares your application's HTTP endpoints using `RouteBuilder Container ()` (`AppRoutes`). By default, `Routes/Api.hs` mounts `GET /api/v1/health` and all generated `apiResource` endpoints inside `group "/api/v1"`.
+
+Because `RouteBuilder` is a standard monad, splitting routes as your API grows requires zero special framework machinery. Simply create `Routes/Admin.hs`, `Routes/Webhooks.hs`, or `Routes/V2.hs` exporting `AppRoutes` values, and compose them directly inside `Routes/Api.hs` using `do` notation.
+
+### Optional Subdirectories as Your App Grows
+
+Because Cabal compiles any directory under `src/BooksApi/` (and `ask sync` detects new modules automatically), you are free to introduce additional directories whenever your domain calls for them:
+
+- **`Middleware/`**: Custom application middlewares such as tenant resolution, request-ID propagation, ETag caching, or role-based authorization guards (`requireRoleMiddleware`).
+- **`Policies/`**: Pure authorization predicates (`canEditBook :: AuthUser -> Book -> Bool`) kept separate from controllers.
+- **`Clients/`**: Outbound HTTP integration Handles (for example `StripeClient`, `SendGridClient`, or `GitHubClient`) wrapping `http-client-tls`.
+- **`Jobs/` or `Workers/`**: Background worker pools and `TBQueue` job definitions started cleanly at boot time.
+
+## Auto-Wiring Markers
+
+To let `ask make:resource` automatically wire newly generated services and routes without destructively reformatting your Haskell source code, `ask new` places four lightweight comment markers inside `AppServiceProvider.hs` and `Routes/Api.hs`:
+
+```haskell
+-- Inside src/BooksApi/Providers/AppServiceProvider.hs:
+-- [ask:provider-imports]
+-- [ask:providers]
+
+-- Inside src/BooksApi/Routes/Api.hs:
+-- [ask:route-imports]
+-- [ask:routes]
+```
+
+Whenever you run `ask make:resource Author`, the CLI checks whether the import and registration lines are already present; if not, it inserts them cleanly right above each marker so repeated runs remain completely idempotent.
+
+<Callout variant="warning">
+  If you delete or rename any of the `-- [ask:...]` markers, `ask make:resource` will still generate your Domain, Repository, Service, Controller, and Migration files safely, but it will skip automatic wiring and print a reminder to register the provider and route manually.
+</Callout>

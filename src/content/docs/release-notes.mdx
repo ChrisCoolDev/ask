@@ -1,0 +1,110 @@
+---
+title: Release Notes
+section: Prologue
+description: Release history, PVP versioning guarantees, GHC toolchain support policy, and complete feature breakdown for Ask 0.1.0.0.
+---
+import Callout from '../../components/Callout.astro';
+
+## Versioning Scheme
+
+Ask and all seven companion packages published on Hackage follow the [Haskell Package Versioning Policy (PVP)](https://pvp.haskell.org/). Under the PVP, every release version takes the form `A.B.C.D`:
+
+- **`A.B` (Major Version)**: Breaking API changes, removed exports, or incompatible behavioral shifts increment either `A` or `B`.
+- **`C` (Minor Version)**: Additive, backwards-compatible features (such as new validation rules, query builder combinators, middleware helpers, or CLI flags) increment `C` while keeping existing signatures intact.
+- **`D` (Patch Version)**: Bug fixes, performance improvements, internal refactoring, and documentation updates that do not alter the public API increment `D`.
+
+All eight packages in the `0.1` release series share compatible `>= 0.1 && < 0.2` dependency bounds. When your `.cabal` file constrains `ask >= 0.1 && < 0.2` alongside `ask-db-sqlite >= 0.1 && < 0.2` or `ask-db-postgres >= 0.1 && < 0.2`, running `cabal update` and rebuilding pulls in patch and minor releases safely without breaking compilation.
+
+## Toolchain and Support Policy
+
+Ask targets modern GHC releases and enables `GHC2021` across all packages and scaffolded applications. This lets application code use dot-notation field access (`OverloadedRecordDot`), duplicate record field names (`DuplicateRecordFields`), `DerivingStrategies`, and `ImportQualifiedPost` out of the box without listing boilerplate pragmas at the top of every module.
+
+| Component | Supported Range | Verified Baseline | Notes |
+| --- | --- | --- | --- |
+| GHC | `9.6` to `9.10` | `9.10.3` | Tested on macOS (arm64/x86_64) and Linux (x86_64) |
+| `base` | `>= 4.18 && < 4.22` | `4.20.2.0` | Standard `GHC2021` language edition |
+| `cabal-install` | `3.0` and newer | `3.12.1.0` | Supports `cabal.project` and `list-bin` |
+| SQLite | Bundled via `direct-sqlite` | SQLite 3.35+ | Requires `RETURNING` clause support for `runInsertReturning` |
+| PostgreSQL | `libpq` system library | PostgreSQL 14+ | Tested with `postgresql-libpq` and `pg_advisory_xact_lock` |
+| WAI / Warp | `wai >= 3.2`, `warp >= 3.3` | `wai 3.2`, `warp 3.4` | Full HTTP/1.1, HTTP/2, streaming, and `sendfile(2)` |
+
+### Platform Notes
+
+On Linux and macOS, `ask-http` installs POSIX signal handlers (`SIGTERM` and `SIGINT`) automatically via `System.Posix.Signals` so Warp drains in-flight requests cleanly during rolling deployments. On non-POSIX targets, Warp falls back cleanly to standard termination without requiring platform-specific application code.
+
+When installing `ask-db-postgres`, the C client library `libpq` and `pkg-config` headers must be available at build time (`libpq-dev` on Debian/Ubuntu, `libpq` via Homebrew on macOS). If you only use `ask-db-sqlite`, no external system database library is required because `direct-sqlite` compiles SQLite directly into your binary.
+
+## Ask 0.1.0.0
+
+**Release Date:** December 9, 2026
+
+Ask `0.1.0.0` is the initial public release of the Ask web framework on Hackage. It delivers a complete, production-ready Haskell web stack spanning eight modular packages (`ask`, `ask-core`, `ask-validation`, `ask-http`, `ask-db`, `ask-db-sqlite`, `ask-db-postgres`, and `ask-cli`) designed around Laravel's developer ergonomics and idiomatic Haskell's `ReaderT` plus Handle architecture.
+
+### Declarative Application Builder (`Ask.Application`)
+
+The umbrella `ask` package introduces `Ask.Application`, unifying server configuration, logging, database pools, migrations, dependency registration, boot-time validation, and route compilation inside a single `configureApp` block in `App.hs`.
+
+Key highlights include:
+
+- **Ergonomic configuration combinators**: `useAppName`, `useDefaultPort`, `useHost`, `useServerConfig`, `useMaxBodyBytes`, `useRequestTimeout`, `useGracefulShutdownTimeout`, `useLogFormat`, `useLogLevel`, `useExceptionHandler`, `useMiddlewares`, `addMiddleware`, `useDatabase`, `useMigrationsDir`, and `disableAutoMigrations`.
+- **Composable `ServiceProvider` units**: Bundle `ContainerBuilder` registrations, `DependencyCheck` assertions, and scoped `RouteBuilder` endpoints inside reusable `ServiceProvider` records (`emptyProvider`, `registerProvider`, `registerProviders`).
+- **Deterministic lifecycle management**: `withBootedApp`, `withBootedAppWith`, and `runApp` initialize resources inside nested `bracket` scopes so database pools drain and `fast-logger` buffers flush in strict reverse order on normal exit, exceptions, `SIGTERM`, or `SIGINT`.
+- **Zero-boot route inspection**: Running any compiled Ask executable with `--routes` prints the complete formatted route table via `formatRoutesTable` and exits immediately without opening sockets or database pools.
+
+### IoC Container and Compile-Time Dependency Injection (`ask-core`)
+
+`ask-core` ships with two complementary dependency injection layers that interoperate seamlessly:
+
+- **Runtime IoC `Container` (`Ask.Core.Container`)**: A `TypeRep`-indexed dependency container built via `ContainerBuilder` (`singleton`, `provide`, `resolveIn`, `tryResolveIn`, `buildContainer`) and consumed in handlers via `resolve` and `tryResolve`.
+- **Boot-time dependency checks**: Registering `requireDependency @MyService` in `configureApp` (backed by `requireDep` and `validateContainerIO`) fails fast at startup if any required service is missing, eliminating runtime surprise errors in production.
+- **Compile-time `Has dep env` (`Ask.Core.DI`)**: Enables polymorphic helpers (`inject`, `injectWith`) that work both with `Container` (via the built-in `Typeable dep => Has dep Container` instance) and with custom strongly typed `env` records.
+- **Configuration, structured logging, errors, and pagination**: Includes `.env` parsing merged with process environment precedence (`Ask.Core.Config`), zero-copy `fast-logger` output in human-readable text or JSON with 1-second cached UTC timestamps (`Ask.Core.Logger`), structured `HttpError` helpers (`Ask.Core.Error`), and `Paginated` envelopes (`Ask.Core.Pagination`).
+
+### Segment Trie Router, Streaming HTTP, Security, and OpenAPI (`ask-http`)
+
+`ask-http` builds a fast, zero-boilerplate HTTP runtime directly on WAI and Warp:
+
+- **Immutable Segment Trie `Router`**: Guarantees deterministic route priority (static segments beat `:param` segments, which beat `*wildcard` segments, with backtracking), automatic `HEAD` fallback to `GET` handlers, and automatic `405 Method Not Allowed` responses populated with an accurate `Allow` header.
+- **RESTful resources and route groups**: `group`, `useMiddleware`, `withMiddlewares`, and `apiResource` / `ResourceController` (`index`, `store`, `show`, `update` on both `PUT` and `PATCH`, and `destroy`).
+- **Zero-lookup boot factories**: `useRoutesWith` allows resolving hot services once at boot time and capturing them directly in route handler closures for maximum throughput.
+- **Lazy request bodies and streaming I/O**: `fromWaiRequestLazyWith` avoids buffering request bodies before authentication or routing finishes. Handlers can read cached JSON payloads (`jsonBody`, `validatedJsonBody`) or stream large uploads in constant memory (`streamBody`, `streamBodyWithLimit`, `saveBodyToFile`). Responses support Aeson `Builder` encoding (`ok`, `created`), kernel `sendfile(2)` downloads and HTTP byte ranges (`sendFile`, `fileRangeResponse`), chunked streams (`stream`), and Server-Sent Events (`sse`).
+- **Built-in production middleware and auth**: Ships with error-preserving `corsMiddleware`, monotonic-clock `requestLoggerMiddleware`, `securityHeadersMiddleware`, STM sliding-window `newRateLimitMiddleware` (with automatic stale-key pruning above 1,024 keys), `compressionMiddleware` (gzip), `bearerAuthMiddleware`, and HS256 JWT signing and constant-time verification via `crypton` and `ram` (`Ask.Http.Jwt`).
+- **OpenAPI 3.1.0 and Swagger UI**: `Ask.Http.OpenApi` introspects your compiled `Router` automatically into an OpenAPI `3.1.0` JSON document (`openApiJsonHandler`) and serves an interactive Swagger UI page (`swaggerUiHandler`).
+
+### Applicative Validation (`ask-validation`)
+
+`ask-validation` implements `Validation ValidationErrors a` with an `Applicative` instance that checks every field in a request payload in a single pass instead of stopping at the first failure. Combined with `validatedJsonBody`, invalid payloads return a `422 Unprocessable Entity` JSON envelope containing every field error under `"details"`, including dot-prefixed nested object paths via `nested`. Built-in rules cover blank checks, length bounds, email format, prefix/suffix checks, numeric ranges, list size bounds, membership (`oneOf`), custom predicates (`custom`), and message overrides (`withMessage`).
+
+### Multi-Dialect Database Layer (`ask-db`, `ask-db-sqlite`, `ask-db-postgres`)
+
+Ask separates SQL abstractions from concrete database drivers:
+
+- **Shared `DbHandle` and reentrant transactions**: A per-thread `TxRegistry` tracks active transactions so calling `inTransaction` inside an existing transaction automatically creates a SQL `SAVEPOINT` via `withNestedSavepoint` instead of deadlocking or failing with nested `BEGIN` errors.
+- **Dialect-aware `QueryBuilder`**: Composes `SELECT`, `COUNT`, `INSERT`, `INSERT ... RETURNING`, `UPDATE`, `DELETE`, `LIKE` escaping (`whereContains`, `escapeLikePattern`), and `runPaginate` queries using `?` for SQLite and `$1, $2, ...` for PostgreSQL, alongside pure SQL rendering functions (`renderSelect`, `renderInsert`, `renderUpdate`, `renderDelete`) for unit testing.
+- **SQLite driver (`ask-db-sqlite`)**: Automatically configures WAL mode, foreign keys, a 5-second busy timeout, an 8-connection concurrent read-only WAL pool, and a 64-entry prepared statement cache per connection, plus `sqliteInMemory` for instant test isolation.
+- **PostgreSQL driver (`ask-db-postgres`)**: Pools `postgresql-libpq` connections via `resource-pool` (default 16 connections) with OID-aware encoding and decoding for integers, floats, `Scientific` numerics, booleans, `bytea`, timestamps, UUIDs, and `json`/`jsonb`.
+- **SQL Migrations (`Ask.Db.Migration`)**: Parses versioned `.sql` files with `-- +ask Up` and `-- +ask Down` markers, records applied versions in `ask_migrations`, serializes concurrent startup runs on PostgreSQL via `pg_advisory_xact_lock`, and supports rollbacks via `rollbackLastMigration`.
+
+### Artisan-Style CLI (`ask-cli`)
+
+`ask-cli` ships the standalone `ask` executable supporting `new`, `make:resource`, `make:controller`, `make:service`, `make:repository`, `make:migration`, `dev`, `serve`, `build`, `routes`, `sync`, `--version`, and `help`. `ask make:resource` scaffolds an entire five-file vertical slice and wires imports, service provider registrations, routes, and `.cabal` `exposed-modules` automatically.
+
+## Checking Your Installed Version
+
+You can inspect the runtime Ask library version programmatically via the `askVersion :: String` constant exported from `Ask`, or verify the globally installed CLI from your terminal:
+
+```sh
+ask --version
+```
+
+```haskell
+import Ask (askVersion)
+
+healthHandler :: AppHandler
+healthHandler _req =
+  ok (object ["status" .= ("ok" :: Text), "framework" .= askVersion])
+```
+
+<Callout variant="tip">
+  For details on how the eight Hackage packages fit together and which ones you should add to `build-depends`, continue to [Packages](/docs/packages).
+</Callout>

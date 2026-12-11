@@ -1,0 +1,26 @@
+---
+interface Props {
+  tabs: string[];
+}
+
+const { tabs } = Astro.props;
+---
+
+<div class="code-tabs" data-code-tabs>
+  <div class="code-tabs-header" role="tablist">
+    {tabs.map((tab, idx) => (
+      <button
+        type="button"
+        role="tab"
+        class={`code-tab-btn ${idx === 0 ? 'is-active' : ''}`}
+        aria-selected={idx === 0 ? 'true' : 'false'}
+        data-tab-index={idx}
+      >
+        {tab}
+      </button>
+    ))}
+  </div>
+  <div class="code-tabs-panels">
+    <slot />
+  </div>
+</div>

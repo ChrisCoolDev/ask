@@ -1,0 +1,174 @@
+---
+title: OpenAPI & Swagger
+section: Digging Deeper
+description: Introspect your compiled Ask Router into OpenAPI 3.1.0 JSON specifications, serve interactive Swagger UI, enrich specs with custom schemas and security definitions, and export specs in CI.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Keeping API documentation accurate as endpoints evolve is one of the hardest discipline problems on backend teams. Hand-edited YAML specifications inevitably drift from production routes, breaking frontend SDK generators and confusing third-party integrators.
+
+`Ask.Http.OpenApi` eliminates route drift by introspecting your compiled `Router env` directly at runtime or build time. With a few lines in `App.hs`, Ask generates a standards-compliant **OpenAPI 3.1.0** JSON specification (`generateOpenApiSpec`), serves it over HTTP (`openApiJsonHandler`), and mounts an interactive **Swagger UI** explorer (`swaggerUiHandler`).
+
+## Mounting `/openapi.json` and `/docs`
+
+Because `openApiJsonHandler` inspects a compiled `Router env`, build your application routes once via `buildRouter apiRoutes` and mount the specification and UI endpoints alongside your real routes in `App.hs`:
+
+```haskell
+module BooksApi.App (app) where
+
+import Ask
+import Ask.Db.Sqlite (sqliteFromEnv)
+import BooksApi.Providers.AppServiceProvider (appProviders)
+import BooksApi.Routes.Api (apiRoutes)
+
+apiDocInfo :: OpenApiInfo
+apiDocInfo =
+  OpenApiInfo
+    { title       = "Books API"
+    , version     = "1.0.0"
+    , description = Just "RESTful Books API built with the Ask Haskell framework"
+    }
+
+app :: AskApp
+app = configureApp $ do
+  useAppName "books-api"
+  useDefaultPort 3000
+  useDatabase (sqliteFromEnv "books.sqlite3")
+  register appProviders
+  useRoutes $ do
+    apiRoutes
+    let compiledApi = buildRouter apiRoutes
+    get "/openapi.json" (openApiJsonHandler apiDocInfo compiledApi)
+    get "/docs"         (swaggerUiHandler "/openapi.json")
+```
+
+Notice why `compiledApi` is built strictly from `apiRoutes` before registering `/openapi.json` and `/docs`: this ensures the generated specification documents only your real business endpoints instead of documenting the documentation endpoints themselves.
+
+Start your development server with `ask dev` and open:
+
+- `http://localhost:3000/openapi.json` to inspect the raw OpenAPI 3.1.0 JSON document.
+- `http://localhost:3000/docs` to browse, filter, and execute live HTTP requests through Swagger UI.
+
+### Including Routes from Modular `ServiceProvider`s
+
+If your application registers routes across multiple `ServiceProvider`s (such as `authProvider`, `billingProvider`, and `apiRoutes`), combine them into a single `allApiRoutes :: AppRoutes` action (or pass `booted.router` via a custom handler) so `compiledApi` captures every endpoint in the application:
+
+```haskell
+allApiRoutes :: AppRoutes
+allApiRoutes = do
+  authProvider.routes
+  billingProvider.routes
+  apiRoutes
+```
+
+Alternatively, if you want to document only public v1 endpoints while excluding internal `/internal/*` health or metrics routes, compile only the public `RouteBuilder` into `compiledApi`.
+
+## How `generateOpenApiSpec` Introspects Your Router
+
+`generateOpenApiSpec :: OpenApiInfo -> Router env -> Value` traverses every `RouteInfo` returned by `listRoutes router` and maps it into OpenAPI `3.1.0` paths, parameters, tags, operation IDs, and response skeletons.
+
+### 1. Path Parameter Translation
+
+Ask route segments starting with `:` (named parameter) or `*` (wildcard catch-all) are converted automatically into OpenAPI curly-brace path templates. For example:
+
+- `/api/v1/books/:id` becomes `/api/v1/books/{id}`
+- `/api/v1/authors/:authorId/books/:bookId` becomes `/api/v1/authors/{authorId}/books/{bookId}`
+- `/files/*filepath` becomes `/files/{filepath}`
+
+For every parameter segment discovered in a route path, Ask emits a required OpenAPI path parameter entry automatically:
+
+```json
+{
+  "name": "authorId",
+  "in": "path",
+  "required": true,
+  "schema": {
+    "type": "string"
+  }
+}
+```
+
+### 2. Automatic Tag Grouping
+
+To organize Swagger UI cleanly into collapsible resource groups without requiring manual annotations on every route, Ask derives an operation tag directly from the route path:
+
+1. Leading `/api` and `/api/vN` version prefixes (such as `/api/v1` or `/api/v2`) are stripped.
+2. Dynamic parameter and wildcard segments are ignored.
+3. The first remaining static segment becomes the tag name. For example, `GET /api/v1/books/:id/reviews` receives `"tags": ["books"]`.
+4. Root paths without static segments (such as `GET /`) fall back to `"tags": ["default"]`.
+
+### 3. Deterministic `operationId` Generation
+
+Every operation receives a deterministic `operationId` composed from the lowercase HTTP verb and sanitized path segments, which makes generated TypeScript, Swift, or Kotlin SDK client method names stable across deployments:
+
+- `GET /` -> `get_root`
+- `GET /api/v1/books` -> `get_api_v1_books`
+- `POST /api/v1/books` -> `post_api_v1_books`
+- `GET /api/v1/books/:id` -> `get_api_v1_books_id`
+- `DELETE /api/v1/books/:id` -> `delete_api_v1_books_id`
+
+### 4. Standard Response Envelopes
+
+Every generated operation ships with baseline response definitions covering `200`, `400`, `422`, and `500` so OpenAPI validators and documentation portals recognize Ask's standard error conventions immediately.
+
+## Enriching the Generated Specification
+
+Because `generateOpenApiSpec` returns a standard Aeson `Value` (`Object`), you can enrich the generated OpenAPI document before serving it: adding production `servers` URLs, Bearer JWT `components.securitySchemes`, or detailed JSON request/response `components.schemas`:
+
+```haskell
+import Data.Aeson (Value (Object), object, (.=))
+import Data.Aeson.KeyMap qualified as KM
+
+enrichedOpenApiSpec :: Router Container -> Value
+enrichedOpenApiSpec router =
+  case generateOpenApiSpec apiDocInfo router of
+    Object root ->
+      Object
+        ( KM.insert "servers"
+            (toJSON [object ["url" .= ("https://api.example.com" :: Text), "description" .= ("Production" :: Text)]])
+        $ KM.insert "components"
+            ( object
+                [ "securitySchemes" .= object
+                    [ "bearerAuth" .= object
+                        [ "type" .= ("http" :: Text)
+                        , "scheme" .= ("bearer" :: Text)
+                        , "bearerFormat" .= ("JWT" :: Text)
+                        ]
+                    ]
+                ]
+            )
+            root
+        )
+    other -> other
+```
+
+Serve the enriched spec directly with `get "/openapi.json" (\_ -> ok (enrichedOpenApiSpec compiledApi))` while keeping `swaggerUiHandler "/openapi.json"` unchanged.
+
+## Securing Documentation in Production
+
+Public developer APIs often expose `/docs` and `/openapi.json` openly. For internal services or B2B APIs where endpoint paths should remain private, choose one of two strategies:
+
+1. **Conditional mounting via `Config`**: Mount `/docs` and `/openapi.json` only when `APP_DEBUG=true` or `DOCS_ENABLED=true` (using `useRoutesWith` to inspect `Config` at boot).
+2. **Protect behind middleware**: Place `/openapi.json` and `/docs` inside a `group` protected by `jwtAuthMiddleware` or an internal network proxy rule.
+
+<Callout variant="note">
+  `swaggerUiHandler specUrl` serves an HTML5 page that loads `swagger-ui-dist@5` assets from `unpkg.com` and points Swagger UI at `specUrl`. In air-gapped or strict-CSP environments without public CDN access, keep `openApiJsonHandler` and serve a local copy of `swagger-ui-dist` static files via `sendFile`, or point tools like Scalar, Redoc, Insomnia, or Postman directly at `/openapi.json`.
+</Callout>
+
+## Exporting OpenAPI Specs in CI and Testing Route Coverage
+
+Because `generateOpenApiSpec` is completely pure (no database, no Warp socket, no `IO`), you can generate a committed `openapi.json` artifact in CI for OpenAPI diffing (`oasdiff`) or TypeScript client codegen (`openapi-typescript`):
+
+```haskell
+import Data.Aeson qualified as Aeson
+import Data.ByteString.Lazy qualified as BSL
+
+exportOpenApiArtifact :: FilePath -> IO ()
+exportOpenApiArtifact dest = do
+  let spec = generateOpenApiSpec apiDocInfo (buildRouter apiRoutes)
+  BSL.writeFile dest (Aeson.encode spec)
+```
+
+You can also add a fast Hspec test verifying that `/openapi.json` returns `200 OK`, declares `"openapi": "3.1.0"`, and includes every critical resource path in `"paths"`, catching accidental route deletions before code reaches production.

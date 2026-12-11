@@ -1,0 +1,173 @@
+---
+title: Streaming & Files
+section: Digging Deeper
+description: Handle large file uploads in O(1) memory with streamBody and saveBodyToFile, serve zero-copy kernel sendfile downloads and HTTP 206 byte ranges, and emit chunked streams and Server-Sent Events.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Buffering entire HTTP request payloads in memory before routing and buffering entire response payloads before writing to the socket works well for 10 KB JSON requests, but fails catastrophically as soon as your API accepts 500 MB archive uploads, serves video or PDF downloads, exports 250,000-row CSV reports, or pushes real-time updates over long-lived connections.
+
+Ask exposes WAI and Warp's streaming architecture cleanly on both sides of the wire so uploads, downloads, exports, and live feeds all run in constant `O(1)` memory.
+
+## Constant-Memory Upload Streaming (`Ask.Http.Request`)
+
+When Warp receives a request, `fromWaiRequestLazyWith` attaches a lazy `BodyStream` to `req.bodySource` without reading a single chunk from the socket upfront. Each endpoint decides whether to buffer JSON (`jsonBody`, `readBody`) or stream directly (`streamBody`, `streamBodyWithLimit`, `saveBodyToFile`).
+
+### Streaming Uploads Directly to Disk (`saveBodyToFile`)
+
+`saveBodyToFile :: Maybe Int64 -> FilePath -> Request -> AskM env Int64` opens the destination file in binary mode inside `withBinaryFile`, pipes every incoming WAI chunk straight to disk via `BS.hPut`, enforces an optional byte limit, and returns the exact total bytes written:
+
+```haskell
+uploadArchive :: AppHandler
+uploadArchive req = do
+  let maxUploadBytes = Just (250 * 1024 * 1024) -- 250 MiB cap (or Nothing for unbounded)
+  bytesWritten <- saveBodyToFile maxUploadBytes "/var/uploads/import.tar.gz" req
+  created (object ["bytes_written" .= bytesWritten])
+```
+
+If an incoming upload exceeds `maxUploadBytes`, streaming stops immediately on the offending chunk and Ask aborts with HTTP `413 PAYLOAD_TOO_LARGE`. Because `saveBodyToFile` uses `withRunInIO` and `withBinaryFile`, the OS file handle closes cleanly even on mid-stream aborts or client disconnects.
+
+For production uploads, write to a temporary filename first (for example `import.tar.gz.part`), remove the partial file inside `onException` if `saveBodyToFile` aborts, and atomically rename (`System.Directory.renameFile`) to the final path only after streaming completes.
+
+### Streaming to Custom Sinks (`streamBody` and `streamBodyWithLimit`)
+
+When you want to process bytes on the fly without writing to local disk (such as computing a streaming SHA-256 checksum, parsing NDJSON lines incrementally, or uploading chunks directly to S3/GCS), pass a chunk callback `(BS.ByteString -> IO ())` to `streamBody` or `streamBodyWithLimit`:
+
+```haskell
+import Crypto.Hash (Context, Digest, SHA256, hashFinalize, hashInit, hashUpdate)
+import Data.ByteArray.Encoding (Base (Base16), convertToBase)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.Text.Encoding qualified as TE
+
+checksumUpload :: AppHandler
+checksumUpload req = do
+  ctxRef <- liftIO (newIORef (hashInit :: Context SHA256))
+  totalBytes <- streamBodyWithLimit (Just (50 * 1024 * 1024)) req $ \chunk ->
+    modifyIORef' ctxRef (`hashUpdate` chunk)
+  finalCtx <- liftIO (readIORef ctxRef)
+  let digest = hashFinalize finalCtx :: Digest SHA256
+      hexSha = TE.decodeUtf8 (convertToBase Base16 digest)
+  ok (object ["bytes" .= totalBytes, "sha256" .= hexSha])
+```
+
+- `streamBody req sink`: Enforces the global `ServerConfig.maxBodyBytes` limit automatically.
+- `streamBodyWithLimit (Just cap) req sink`: Enforces an explicit per-route byte cap.
+- `streamBodyWithLimit Nothing req sink`: Streams arbitrarily large payloads regardless of `MAX_BODY_BYTES`.
+
+### Per-Route Buffered Body Limits (`readBodyWithLimit`)
+
+When a specific JSON bulk-import endpoint needs a larger buffered body limit than the global 1 MiB default (or a webhook endpoint needs a tighter 128 KiB limit), call `readBodyWithLimit :: Int -> Request -> AskM env BSL.ByteString`. Unlike `streamBody`, `readBodyWithLimit` caches the buffered `BSL.ByteString` in `BodyStream.consumedRef` so calling `jsonBody` afterward still reads the cached bytes safely.
+
+<Callout variant="warning">
+  Once a route calls `streamBody`, `streamBodyWithLimit`, or `saveBodyToFile`, the request body stream is consumed in one pass and cannot be re-read afterward by `readBody` or `jsonBody`. Always verify authentication headers, content types, and route parameters **before** consuming the stream.
+</Callout>
+
+## Zero-Copy File Downloads (`sendFile` and `fileResponse`)
+
+`sendFile :: BS.ByteString -> FilePath -> AskM env Response` (and its pure counterpart `fileResponse :: Int -> BS.ByteString -> FilePath -> Response`) build a response backed by `StreamFile path Nothing`. When `toWaiResponse` hands the response to Warp, WAI uses `Wai.responseFile`, instructing the operating system kernel to copy file pages straight from disk cache to the TCP socket via `sendfile(2)` without loading the file into Haskell's garbage-collected heap:
+
+```haskell
+import Data.ByteString.Char8 qualified as BS8
+import System.Directory (doesFileExist)
+
+downloadInvoice :: AppHandler
+downloadInvoice req = do
+  invoiceId <- requireParam @Int64 "id" req
+  let path = "/var/storage/invoices/invoice-" <> show invoiceId <> ".pdf"
+  exists <- liftIO (doesFileExist path)
+  if not exists
+    then abortNotFound "Invoice PDF not found"
+    else do
+      res <- sendFile "application/pdf" path
+      pure
+        ( withHeader
+            "Content-Disposition"
+            ("attachment; filename=\"invoice-" <> BS8.pack (show invoiceId) <> ".pdf\"")
+            res
+        )
+```
+
+### Preventing Directory Traversal
+
+Never concatenate raw user strings or `*filepath` wildcard parameters directly onto a storage root without canonicalization and prefix verification. Even better, map opaque database IDs (`Int64`, `UUID`) to controlled filenames on disk. If you must serve nested relative paths, canonicalize both the storage root and candidate path via `System.Directory.canonicalizePath` and verify that the resolved file remains strictly inside the storage root before calling `sendFile`.
+
+## HTTP `206 Partial Content` Byte-Range Downloads
+
+Media players (`<video>`, `<audio>`) and download managers send `Range: bytes=start-end` headers to seek or resume downloads. Use `fileRangeResponse :: Int -> BS.ByteString -> FilePath -> Wai.FilePart -> Response` to serve partial byte ranges via `sendfile(2)`:
+
+```haskell
+import Data.ByteString.Char8 qualified as BS8
+import Network.Wai qualified as Wai
+
+serveMediaRange :: FilePath -> Integer -> Integer -> Integer -> AppHandler
+serveMediaRange path startByte endByte totalSize _req =
+  let byteCount = endByte - startByte + 1
+      part = Wai.FilePart
+        { Wai.filePartOffset    = startByte
+        , Wai.filePartByteCount = byteCount
+        , Wai.filePartFileSize  = totalSize
+        }
+      contentRange =
+        BS8.pack ("bytes " <> show startByte <> "-" <> show endByte <> "/" <> show totalSize)
+      res = fileRangeResponse 206 "video/mp4" path part
+   in pure
+        ( withHeader "Accept-Ranges" "bytes"
+            . withHeader "Content-Range" contentRange
+            $ res
+        )
+```
+
+Always validate `0 <= startByte && startByte <= endByte && endByte < totalSize`; return `416 Range Not Satisfiable` with `Content-Range: bytes */<totalSize>` if the requested range falls outside the file bounds.
+
+## Chunked Streaming Responses (`stream`)
+
+When exporting dynamic reports (CSV, NDJSON, or database dumps) where total output size is unknown upfront, use `stream :: Int -> BS.ByteString -> ((BS.ByteString -> IO ()) -> IO () -> IO ()) -> AskM env Response`. Warp automatically uses HTTP chunked transfer encoding and writes chunks incrementally without building a giant string in RAM:
+
+```haskell
+import Control.Monad (forM_)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+
+exportBooksNdjson :: AppHandler
+exportBooksNdjson _req = do
+  svc   <- resolve @BookService
+  books <- liftIO svc.listBooks
+  res   <- stream 200 "application/x-ndjson; charset=utf-8" $ \writeChunk flush -> do
+    forM_ books $ \book ->
+      writeChunk (BSL.toStrict (Aeson.encode book) <> "\n")
+    flush
+  pure (withHeader "Content-Disposition" "attachment; filename=\"books.ndjson\"" res)
+```
+
+## Server-Sent Events (`sse`)
+
+For one-way live push streams (deployment logs, progress bars, AI token streaming, live order status feeds), use `sse :: ((Text -> IO ()) -> IO () -> IO ()) -> AskM env Response`:
+
+```haskell
+import Control.Concurrent (threadDelay)
+
+jobProgressStream :: AppHandler
+jobProgressStream _req = sse $ \sendText _flush -> do
+  sendText "event: started\ndata: {\"percent\":0}\n\n"
+  threadDelay 500_000
+  sendText "event: progress\ndata: {\"percent\":50}\n\n"
+  threadDelay 500_000
+  sendText "event: complete\ndata: {\"percent\":100}\n\n"
+```
+
+### SSE Behavior, Compression, and Reverse Proxies
+
+`sse` automatically configures everything browsers' `EventSource` API expects:
+
+- Status `200 OK`
+- `Content-Type: text/event-stream; charset=utf-8`
+- `Cache-Control: no-cache`
+- `Connection: keep-alive`
+- Automatic UTF-8 encoding and immediate socket `flush` after every `sendText` call.
+
+Two production details are especially worth noting:
+
+1. **Zero buffering by `compressionMiddleware`**: `compressionMiddleware` automatically bypasses both `StreamChunks` (`stream` and `sse`) and `StreamFile` (`sendFile`) responses, so SSE events are never delayed inside a gzip buffer.
+2. **Nginx / proxy heartbeats**: Reverse proxies often buffer or time out idle HTTP responses. Add `withHeader "X-Accel-Buffering" "no"` for Nginx and emit a periodic SSE comment heartbeat (`sendText ": keepalive\n\n"`) every 15 to 25 seconds on long-lived streams so intermediate load balancers keep the connection alive.

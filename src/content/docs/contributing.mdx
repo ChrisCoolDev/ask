@@ -1,0 +1,176 @@
+---
+title: Contribution Guide
+section: Prologue
+description: Set up the Dockerized GHC 9.10 development environment, follow Ask code standards, run the full monorepo test suite, and submit pull requests.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Contributions to the Ask framework are welcome across all eight Hackage packages, the reference example application, and this documentation site. Whether you are fixing a subtle edge case in the Segment Trie router, adding a new validation rule, improving SQLite or PostgreSQL diagnostics, or expanding test coverage, following the workflow described in this guide ensures your pull request compiles cleanly with zero warnings and merges smoothly.
+
+Ask is organized as a single Cabal monorepo (`cabal.project`) containing `packages/ask-core`, `packages/ask-validation`, `packages/ask-http`, `packages/ask-db`, `packages/ask-db-sqlite`, `packages/ask-db-postgres`, `packages/ask`, `packages/ask-cli`, and `examples/todo-api`.
+
+## Development Setup
+
+Ask supports two equivalent local workflows: a zero-setup Dockerized toolchain that mirrors continuous integration exactly, and a native GHC/Cabal workflow if you already have GHC `9.10` installed locally.
+
+### Docker Development Workflow
+
+You do not need GHC, Cabal, or `libpq` installed on your host machine to contribute. The repository ships with `Dockerfile.dev`, `docker-compose.yml`, and a `Makefile` targeting GHC `9.10.3`. Named Docker volumes (`ask-cabal-cache` and `ask-dist-newstyle`) persist your Hackage package index and incremental build artifacts across container runs.
+
+```sh
+# 1. Clone your fork of the repository
+git clone https://github.com/ChrisCoolDev/ask_framework.git
+cd ask_framework
+
+# 2. Build the GHC 9.10 development image (ask-dev:ghc9.10)
+make build-image
+
+# 3. Populate the cached Hackage index inside the container volume
+make update
+
+# 4. Compile all packages, executables, and test suites
+make build
+
+# 5. Run every Hspec test suite across the monorepo
+make test
+```
+
+The `Makefile` also provides several everyday shortcuts for exploring the codebase and running the reference example:
+
+```sh
+# Start the reference todo-api server on http://localhost:8080
+make run-example
+
+# Run the ask CLI inside Docker with arbitrary arguments
+make cli ARGS="help"
+make cli ARGS="new demo-api --dir /tmp"
+
+# Launch a Cabal REPL for a specific package (defaults to ask-core)
+make repl PKG=ask-http
+
+# Open an interactive bash shell inside the container
+make shell
+
+# Wipe dist-newstyle build artifacts inside the Docker volume
+make clean
+```
+
+### Native Host Workflow
+
+If you already manage GHC `9.10.3` and Cabal `3.0+` locally through GHCup (along with `libpq` headers for `ask-db-postgres`), you can run Cabal directly from the repository root:
+
+```sh
+cabal update
+cabal build all
+cabal test all --test-show-details=direct
+```
+
+To verify that your changes satisfy CI's strict zero-warning gate before pushing, pass `-Werror` explicitly:
+
+```sh
+cabal build all --ghc-options="-Werror"
+```
+
+<Callout variant="tip">
+  When iterating on a single package such as `ask-http` or `ask-db`, narrow your test runs with `cabal test ask-http --test-show-details=direct` or filter by spec name using `--test-options='--match "Router"'` for sub-second feedback.
+</Callout>
+
+## Monorepo Architecture and Package Boundaries
+
+Keeping Ask's package graph strictly acyclic is a core architectural rule. Before adding a dependency to any `.cabal` file, confirm that it respects the permitted dependency direction:
+
+- `ask-core` has zero internal Ask dependencies and must remain lightweight and self-contained.
+- `ask-validation` depends only on `ask-core`.
+- `ask-db` depends only on `ask-core`.
+- `ask-http` depends on `ask-core` and `ask-validation`, and must **never** depend on `ask-db` or any database driver so HTTP-only services stay database-free.
+- `ask-db-sqlite` and `ask-db-postgres` depend on `ask-core` and `ask-db`.
+- `ask` depends on `ask-core`, `ask-validation`, `ask-http`, and `ask-db`, re-exporting them under `Ask` and adding `Ask.Application`. It must not hard-depend on a concrete SQL driver.
+- `ask-cli` depends on `ask-core` and standard tooling libraries so installing the CLI stays fast.
+
+Never introduce circular dependencies or pull database-specific libraries into `ask-core` or `ask-http`.
+
+## Coding Standards and GHC Conventions
+
+Every package in the monorepo shares the same modern `GHC2021` baseline configured inside its `common warnings` stanza:
+
+```ini
+common warnings
+  default-language:   GHC2021
+  default-extensions:
+    DerivingStrategies
+    DuplicateRecordFields
+    NoFieldSelectors
+    OverloadedRecordDot
+    OverloadedStrings
+  ghc-options:
+    -Wall -Wcompat -Widentities -Wincomplete-record-updates
+    -Wincomplete-uni-patterns -Wmissing-home-modules -Wpartial-fields
+    -Wredundant-constraints
+```
+
+### Compiler Warnings Are Errors
+
+The `main` branch must always stay green with zero GHC warnings. CI enforces `--ghc-options="-Werror"`, which turns unused imports, incomplete pattern matches, partial record selectors, redundant constraints, and missing home modules into build failures.
+
+### Record Design and Strictness
+
+When defining new data types or configuration records:
+
+- Always provide explicit `deriving stock (...)` or `deriving newtype (...)` clauses (thanks to `DerivingStrategies`).
+- Use strict fields (`!Text`, `!Int`, `!Bool`) on data records and configuration structs to avoid accidental thunks on hot request paths.
+- Use `OverloadedRecordDot` (`req.path`, `cfg.port`) and `NoFieldSelectors` so field names remain clean and concise without module-specific prefixes.
+- Avoid partial functions such as `head`, `tail`, `fromJust`, `read`, or `(!!)` anywhere in library code. Prefer explicit pattern matching, `Data.Text.uncons`, `Text.Read.readMaybe`, and `Data.Vector.(!?)`.
+
+### Async Exception Safety
+
+Any code in `ask-core`, `ask-http`, or `ask-db` that catches `SomeException` (for example in middleware, server dispatch, or connection pools) must explicitly inspect `fromException @SomeAsyncException ex` and immediately rethrow asynchronous exceptions. Use `bracket`, `bracket_`, `finally`, or `mask` whenever acquiring or releasing resources such as database connections, prepared statements, or file handles.
+
+### Public API Exports and Haddock Comments
+
+Always use explicit export lists at the top of every module rather than omitting the export list. Add concise Haddock doc comments (`-- | ...`) to every exported type, constructor, and function so generated Hackage documentation remains clear and complete.
+
+## Testing Expectations
+
+Every bug fix and new feature must include Hspec tests under the corresponding package's `test/` directory:
+
+- **Pure logic** (routing, validation rules, SQL rendering, `.env` parsing, JWT verification, pagination math): test every edge case directly in unit specs.
+- **HTTP behavior** (headers, status codes, CORS on errors, streaming limits, rate limits, OpenAPI generation): exercise `toWaiApplicationWith` or `withBootedAppWith` via `Network.Wai.Test`.
+- **Database drivers and migrations**: verify round-trip encoding/decoding, transactions, nested savepoints, and migration rollbacks against `inMemorySqliteConfig` (and PostgreSQL unit parsers in `ask-db-postgres`).
+- **CLI generators**: write temporary-directory specs verifying generated file trees, idempotent auto-wiring markers, and `.cabal` synchronization.
+
+## Branching, Commits, and Pull Requests
+
+Ask follows a clean fork-and-branch pull request workflow:
+
+1. **Create a focused branch from `main`** using a descriptive prefix:
+   - `feat/<short-name>` for new features
+   - `fix/<short-name>` for bug fixes
+   - `docs/<short-name>` for documentation updates
+   - `refactor/<short-name>` for internal cleanups
+   - `chore/<short-name>` for CI, build, or maintenance tasks
+2. **Write Conventional Commits** (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`), keeping commits atomic and descriptive.
+3. **Update `CHANGELOG.md`** inside any package whose public behavior changes so Hackage release notes stay accurate.
+4. **Run the full verification suite** before opening a PR:
+   ```sh
+   make build
+   make test
+   ```
+5. **Open a Pull Request targeting `main`** explaining the motivation, design choices, and test coverage of your change. Keep pull requests focused on one logical change so reviewers can evaluate them thoroughly.
+
+<Callout variant="note">
+  If your change touches a public signature in a published `0.1.x` package, mention whether it is purely additive (compatible with `0.1.x` under PVP) or breaking (requiring a `0.2.0.0` bump) in your pull request description.
+</Callout>
+
+## Documentation Contributions
+
+The documentation site lives in the `docs/` directory as an Astro 5 static site powered by MDX Content Collections. To preview documentation edits locally:
+
+```sh
+cd docs
+npm install
+npm run dev
+```
+
+Before opening a documentation PR, run `cd docs && npm run build` to verify that every MDX page compiles cleanly and all internal `/docs/*` links resolve without error.

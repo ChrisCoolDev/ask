@@ -1,0 +1,168 @@
+---
+title: Getting Started
+section: Testing
+description: Configure Hspec and wai-extra test suites for Ask applications, structure unit and integration tests cleanly, run targeted specs, and wire automated CI pipelines.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Testability is not an afterthought in Ask; it is a direct consequence of the framework's core design. Because every repository, service, logger, and database connection is a plain Haskell Handle, and because `Ask.Application` cleanly separates application assembly (`AskApp` and `withBootedAppWith`) from opening a TCP socket (`runApp`), you can test pure domain logic, business services, SQL migrations, and full HTTP request pipelines instantaneously inside standard **Hspec** suites.
+
+There is no proprietary test runner to learn, no magic global state to reset between specs, and no port-binding flakiness. Every test receives its own isolated `Config`, `Logger`, and `DbHandle`.
+
+## Setting Up Your Cabal Test Suite
+
+Because `ask new` places your entire application inside the `library` stanza under `src/` and keeps `app/Main.hs` to five lines, adding a `test-suite` stanza in `<project-name>.cabal` immediately gives your tests direct access to `App`, `Domain`, `Repositories`, `Services`, `Controllers`, and `Routes`:
+
+```ini
+test-suite books-api-test
+  import:         warnings
+  type:           exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is:        Spec.hs
+  other-modules:
+    BooksApi.DomainSpec
+    BooksApi.ServiceSpec
+    BooksApi.RepositorySpec
+    BooksApi.IntegrationSpec
+  ghc-options:    -threaded -rtsopts -with-rtsopts=-N
+  build-depends:
+    , aeson
+    , ask
+    , ask-db-sqlite
+    , base          >= 4.18 && < 4.22
+    , books-api
+    , bytestring
+    , containers
+    , directory
+    , hspec         >= 2.10 && < 2.12
+    , http-types
+    , text
+    , wai
+    , wai-extra     >= 3.1  && < 3.2
+```
+
+Notice two helpful details:
+
+1. Passing `-threaded -rtsopts -with-rtsopts=-N` on your test executable lets Hspec exercise real multi-threaded concurrency, STM rate limiters, and SQLite WAL pools accurately.
+2. Adding `ask-db-sqlite` to `test-suite` (even when your main `library` targets `ask-db-postgres`) lets fast local integration specs boot against `sqliteInMemory` without requiring a running PostgreSQL instance for every edit.
+
+### Organizing `test/Spec.hs`
+
+You can either wire test modules explicitly in `test/Spec.hs` (fast, zero preprocessors, crystal clear):
+
+```haskell
+module Main (main) where
+
+import BooksApi.DomainSpec qualified as DomainSpec
+import BooksApi.IntegrationSpec qualified as IntegrationSpec
+import BooksApi.RepositorySpec qualified as RepositorySpec
+import BooksApi.ServiceSpec qualified as ServiceSpec
+import Test.Hspec (hspec)
+
+main :: IO ()
+main = hspec $ do
+  DomainSpec.spec
+  RepositorySpec.spec
+  ServiceSpec.spec
+  IntegrationSpec.spec
+```
+
+Or use `hspec-discover` if your test suite grows past a dozen spec files so Hspec discovers every `*Spec.hs` module automatically:
+
+```haskell
+{-# OPTIONS_GHC -F -pgmF hspec-discover #-}
+```
+
+Remember to add `build-tool-depends: hspec-discover:hspec-discover` to your `test-suite` stanza if you enable auto-discovery.
+
+## Running and Filtering Tests
+
+Execute the entire suite from your project root:
+
+```sh
+cabal test --test-show-details=direct
+```
+
+Passing `--test-show-details=direct` streams colored Hspec output and timing directly to your terminal instead of hiding results inside a Cabal log file.
+
+### Filtering Individual Specs with `--match`
+
+When iterating on a single endpoint or bug fix, forward Hspec's `--match` flag through Cabal so only matching `describe` or `it` blocks run:
+
+```sh
+cabal test --test-show-details=direct --test-options='--match "BookService"'
+```
+
+### Re-Running Only Failed Specs (`--rerun`)
+
+During large refactors, Hspec's `--rerun` flag executes only the specs that failed on the previous run:
+
+```sh
+cabal test --test-show-details=direct --test-options='--rerun'
+```
+
+## Ask's Four Complementary Testing Layers
+
+A well-balanced Ask test suite distributes coverage across four layers, maximizing both execution speed and production confidence.
+
+### Layer 1: Pure Domain, Validation, and Policy Unit Tests
+
+Domain validators (`validateCreateBook`), authorization policies (`canUpdateBook`), JSON codecs, `FromParam` parsers, `FromSqlRow` decoders, and `QueryBuilder` SQL renderers (`renderSelect`, `renderUpdate`, `renderDelete`) are 100% pure Haskell functions with zero `IO`. Testing them directly executes hundreds of assertions in less than a millisecond and catches edge cases cleanly.
+
+### Layer 2: Service Unit Tests with In-Memory Handle Fakes
+
+Service Handles accept explicit `Logger` and Repository Handle arguments (`mkBookService :: Logger -> BookRepository -> BookService`). Passing `mkInMemoryBookRepository` and `mkMemoryLogger` tests string normalization, domain error conditions, multi-step workflows, and emitted structured logs in microseconds without touching SQLite or Warp. See [Mocking & Fakes](/docs/mocking).
+
+### Layer 3: Database and Migration Tests
+
+Using `withSqliteDb inMemorySqliteConfig` (and optionally `withPostgresDb` against a test PostgreSQL server in CI), database tests verify your real `.sql` migrations, `-- +ask Down` rollbacks, `UNIQUE` and `FOREIGN KEY` constraints, `FromSqlRow` column positions, nested `SAVEPOINT` rollbacks, and pagination queries against a live SQL engine. See [Database Testing](/docs/database-testing).
+
+### Layer 4: End-to-End HTTP Integration Tests
+
+Using `withBootedAppWith` and `Network.Wai.Test`, HTTP integration tests boot your real `AskApp` with real middlewares (CORS, security headers, rate limiting, JWT authentication, compression), real Segment Trie routing, real JSON decoding, and real migrations in memory without opening a TCP port. See [HTTP Tests](/docs/http-tests).
+
+For testing serialization round-trips, validators, and pagination invariants across hundreds of randomly generated inputs, combine Hspec with QuickCheck as shown in [Property-Based Testing](/docs/property-testing).
+
+## Resolving `migrations/` Paths Reliably
+
+When running `cabal test` from a monorepo root versus inside a package subdirectory, relative paths like `"migrations"` can occasionally differ depending on your working directory. Write a tiny 5-line helper in `test/TestHelpers.hs`:
+
+```haskell
+import System.Directory (doesDirectoryExist)
+
+resolveMigrationsDir :: IO FilePath
+resolveMigrationsDir = do
+  here <- doesDirectoryExist "migrations"
+  pure (if here then "migrations" else "services/books-api/migrations")
+```
+
+## Running Ask Tests in GitHub Actions CI
+
+A minimal GitHub Actions workflow builds with `-Wall`, verifies `--routes`, and runs your complete Hspec suite on every pull request:
+
+```yaml
+name: CI
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: "9.10.3"
+          cabal-version: "3.12"
+      - name: Install libpq headers (if using ask-db-postgres)
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev pkg-config
+      - name: Update Hackage index and build
+        run: cabal update && cabal build all --enable-tests
+      - name: Run Hspec test suite
+        run: cabal test all --test-show-details=direct
+```
+
+<Callout variant="tip">
+  Always keep your test suite fast enough to run locally before every commit. Reserve `mkInMemory*Repository` for exhaustive branch testing of business logic, and use `withBootedAppWith` + `sqliteInMemory` for focused end-to-end HTTP journeys.
+</Callout>

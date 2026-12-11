@@ -1,0 +1,213 @@
+---
+title: Installation
+section: Getting Started
+description: Meet Ask, install the GHC toolchain and Ask CLI, create your first API project, and run it locally.
+---
+import Callout from '../../components/Callout.astro';
+import CodeTabs from '../../components/CodeTabs.astro';
+
+## Meet Ask
+
+Ask is an API-first, Laravel-inspired web framework for Haskell built on `ReaderT`, the Handle pattern, and WAI/Warp. A web framework provides a clear structure and starting point for creating your application, allowing you to focus on modeling your domain and shipping features while the framework takes care of routing, dependency injection, validation, structured logging, database pooling, migrations, and graceful shutdown.
+
+Ask strives to bring the developer experience that makes Laravel enjoyable into Haskell without sacrificing static type safety or Warp's performance. Whether you are a Haskell developer who wants a batteries-included, convention-driven API stack, or a backend engineer coming from Laravel, Go, or Rails who wants to build reliable services in Haskell, Ask gives you a clear, productive path from your first endpoint to production deployment.
+
+### Why Ask?
+
+There are several web libraries available in the Haskell ecosystem, ranging from low-level WAI wrappers to type-level DSLs. Ask is designed around a deliberate sweet spot for building real-world JSON APIs.
+
+#### A Convention-Driven Framework
+
+Instead of asking you to assemble a project structure, configuration parser, logger, router, error format, and migration runner from scratch on every repository, Ask provides a coherent, opinionated stack out of the box. Every project scaffolded with `ask new` shares the same layered structure (`Domain`, `Repositories`, `Services`, `Controllers`, `Providers`, `Routes`), making codebases predictable for both human teams and AI coding assistants.
+
+#### Pragmatic Haskell Without Type-Level Friction
+
+Ask intentionally avoids heavy type-level programming tricks that produce unreadable compiler errors. Applications are built using standard `GHC2021` features (`OverloadedRecordDot`, `DuplicateRecordFields`, `NoFieldSelectors`, `OverloadedStrings`), plain records of functions (Handles), and a simple `ReaderT env IO` monad (`AskM`). Compiler diagnostics stay clear and approachable even as your API grows to dozens of resources.
+
+#### Production-Ready Primitives Built In
+
+From your very first `ask new` project, you inherit lazy `O(1)` streaming request bodies, zero-copy file downloads via WAI `responseFile`, non-blocking buffered logging with `fast-logger`, SQLite WAL mode with concurrent reader pooling and prepared statement caching, pooled PostgreSQL connections via `libpq`, CORS that preserves headers on error responses, security headers, STM sliding-window rate limiting, HS256 JWT authentication, and automatic OpenAPI 3.1 / Swagger UI generation.
+
+## Prerequisites
+
+Before creating your first Ask application, make sure your machine has a modern Haskell toolchain installed.
+
+### Installing GHC and Cabal
+
+Ask supports **GHC 9.6 to 9.10** (tested with GHC `9.10.3`) and **Cabal 3.0+**. The recommended way to install and manage GHC, Cabal, and Haskell Language Server (HLS) on macOS, Linux, and Windows is [GHCup](https://www.haskell.org/ghcup/). Once GHCup is installed, verify your versions:
+
+```sh
+ghc --version
+cabal --version
+```
+
+### PostgreSQL System Headers (Optional)
+
+If you plan to use SQLite (`ask-db-sqlite`, the default), no external system database libraries are required because SQLite is bundled directly. If you plan to use PostgreSQL (`ask-db-postgres`), install your operating system's `libpq` development headers so `postgresql-libpq` can compile:
+
+<CodeTabs tabs={['macOS (Homebrew)', 'Debian / Ubuntu']}>
+  <div>
+```sh
+brew install libpq pkg-config
+```
+  </div>
+  <div>
+```sh
+sudo apt-get update && sudo apt-get install -y libpq-dev pkg-config
+```
+  </div>
+</CodeTabs>
+
+## Creating an Ask Application
+
+### Installing the Ask CLI
+
+The easiest way to create and manage Ask projects is through the global `ask` CLI (`ask-cli`), published on Hackage. First refresh your Hackage package index, then install `ask-cli`:
+
+```sh
+cabal update
+cabal install ask-cli
+```
+
+Cabal installs the `ask` executable into `~/.cabal/bin` (make sure `~/.cabal/bin` is on your shell's `$PATH`). Verify the installation:
+
+```sh
+ask --version
+```
+
+<Callout variant="tip">
+  If you prefer installing the CLI directly from the Git repository instead of Hackage, clone `https://github.com/ChrisCoolDev/ask_framework.git` and run `cabal install exe:ask` inside the cloned directory.
+</Callout>
+
+### Scaffolding a New Project
+
+Once `ask` is installed, run `ask new` with your project name. By default, Ask configures the project with `ask-db-sqlite`. Pass `--dialect postgres` if you want `ask-db-postgres` and PostgreSQL migration templates instead:
+
+<CodeTabs tabs={['SQLite (Default)', 'PostgreSQL']}>
+  <div>
+```sh
+ask new books-api
+cd books-api
+```
+  </div>
+  <div>
+```sh
+ask new books-api --dialect postgres
+cd books-api
+```
+  </div>
+</CodeTabs>
+
+Ask creates a ready-to-compile Cabal project with a `cabal.project` file that resolves `ask` and your database driver directly from Hackage, a `.env.example` file, a `migrations/` folder, a `/api/v1/health` endpoint, and auto-wiring markers in `AppServiceProvider.hs` and `Routes/Api.hs`.
+
+If you want to override default local settings (such as `APP_PORT`, `DB_PATH`, or `DATABASE_URL`), copy `.env.example` to `.env`:
+
+```sh
+cp .env.example .env
+```
+
+### Generating Your First Resource
+
+Rather than creating five files by hand, use `ask make:resource` to scaffold an entire CRUD vertical slice:
+
+```sh
+ask make:resource Book
+```
+
+This single command creates:
+
+- `src/BooksApi/Domain/Book.hs`: the `Book` entity, `CreateBookInput`, JSON codecs, `FromSqlRow`, and `validateCreateBook`.
+- `src/BooksApi/Repositories/BookRepository.hs`: the `BookRepository` Handle with both `mkSqlBookRepository` and `mkInMemoryBookRepository`.
+- `src/BooksApi/Services/BookService.hs`: the `BookService` Handle and `registerBookService` container registrar.
+- `src/BooksApi/Controllers/BookController.hs`: HTTP handlers (`index`, `showItem`, `store`, `destroy`) and `resource :: AppResource`.
+- `migrations/<timestamp>_create_books_table.sql`: a timestamped SQL migration with `-- +ask Up` and `-- +ask Down` sections.
+
+In addition, `ask make:resource` automatically wires `registerBookService` into `AppServiceProvider.hs`, mounts `apiResource "/books" BookController.resource` in `Routes/Api.hs`, and updates `exposed-modules` in `books-api.cabal`.
+
+### Inspecting Routes and Running the Server
+
+Before launching the server, inspect every route compiled into your application:
+
+```sh
+ask routes
+```
+
+Then start the fast development server (which syncs `.cabal` and compiles with `-O0` for quick turnaround):
+
+```sh
+ask dev
+```
+
+On startup, Ask loads `.env`, initializes `fast-logger`, opens the database, automatically runs any pending migrations in `migrations/`, builds and validates the service container, and starts Warp on `http://localhost:8080`. You can immediately exercise the API with `curl`:
+
+```sh
+# Check health endpoint
+curl http://localhost:8080/api/v1/health
+
+# Trigger applicative validation (returns HTTP 422 with field errors)
+curl -X POST http://localhost:8080/api/v1/books \
+  -H "Content-Type: application/json" \
+  -d '{"name": ""}'
+
+# Create a book (returns HTTP 201)
+curl -X POST http://localhost:8080/api/v1/books \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Programming in Haskell"}'
+
+# List all books (returns HTTP 200)
+curl http://localhost:8080/api/v1/books
+```
+
+When you are ready to compile with full `-O2` optimizations for staging or production, run `ask build --release` and `ask serve --release`.
+
+## Manual Installation in an Existing Project
+
+If you already have a Cabal project and want to integrate Ask manually without `ask new`, add `ask` and your preferred database driver to `build-depends`. Ask strongly recommends enabling its standard set of `GHC2021` default extensions in a shared `common` stanza:
+
+```ini
+cabal-version: 3.0
+name:          my-api
+version:       0.1.0.0
+build-type:    Simple
+
+common warnings
+  default-language:   GHC2021
+  default-extensions:
+    DeriveAnyClass
+    DerivingStrategies
+    DuplicateRecordFields
+    NoFieldSelectors
+    OverloadedRecordDot
+    OverloadedStrings
+  ghc-options: -Wall -Wcompat
+
+library
+  import:          warnings
+  hs-source-dirs:  src
+  build-depends:
+    , aeson
+    , ask           >=0.1 && <0.2
+    , ask-db-sqlite >=0.1 && <0.2
+    , base          >=4.18 && <4.22
+    , containers
+    , text
+    , wai
+```
+
+<Callout variant="note">
+  Why these extensions? `DuplicateRecordFields` and `NoFieldSelectors` let multiple domain models reuse clean field names like `id`, `name`, `title`, or `status` without naming conflicts, while `OverloadedRecordDot` lets you read fields cleanly using dot notation (`book.title`, `req.path`, `svc.listBooks`).
+</Callout>
+
+## IDE and Editor Support
+
+Because every Ask project is a standard Cabal 3.0 package with an explicit `exposed-modules` list and `cabal.project`, **Haskell Language Server (HLS)** works out of the box in VS Code, Neovim, Emacs, and Zed. Whenever you add or delete `.hs` files manually under `src/`, run `ask sync` so `*.cabal` stays aligned with the filesystem and HLS immediately recognizes the new modules.
+
+## Next Steps
+
+Now that you have created and run your first Ask application, continue with the core guides to understand how every layer works:
+
+- [Configuration](/docs/configuration): Learn how `configureApp`, `.env` files, and environment overrides work.
+- [Directory Structure](/docs/directory-structure): Walk through every directory and module in an Ask project.
+- [Request Lifecycle](/docs/lifecycle): Understand what happens from boot time through Warp dispatch and shutdown.
+- [Routing](/docs/routing) and [Controllers](/docs/controllers): Build structured REST APIs, groups, and middleware scopes.
+- [Database](/docs/database) and [Query Builder](/docs/queries): Work with SQLite, PostgreSQL, transactions, and migrations.

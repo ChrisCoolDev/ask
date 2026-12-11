@@ -1,0 +1,231 @@
+---
+title: HTTP Tests
+section: Testing
+description: Write fast, deterministic end-to-end HTTP integration tests against your real AskApp using withBootedAppWith, sqliteInMemory, and Network.Wai.Test.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+End-to-end HTTP tests give you the highest confidence that every piece of your API works together as clients experience it: routing precedence, middleware ordering, CORS headers, JWT authentication, role guards, JSON decoding, `422` applicative validation envelopes, SQL migrations, and error serialization.
+
+Because Ask exposes `withBootedAppWith` and `booted.waiApp :: Wai.Application`, you can run your real `AskApp` completely in memory with `wai-extra`'s `Network.Wai.Test` (`runSession`, `srequest`), achieving full end-to-end realism with zero TCP ports, zero flaky sleeps, and millisecond execution times.
+
+## Reusable HTTP Test Helpers
+
+Before writing your first integration spec, create a small helper module (`test/TestHelpers.hs`) for building JSON requests, attaching Bearer tokens, and decoding JSON responses cleanly:
+
+```haskell
+module TestHelpers
+  ( withTestApp
+  , getReq
+  , jsonReq
+  , authedJsonReq
+  , expectStatus
+  , decodeJsonBody
+  ) where
+
+import Ask
+import Ask.Db.Sqlite (sqliteInMemory)
+import BooksApi.App (app)
+import Data.Aeson (FromJSON, ToJSON, eitherDecode, encode)
+import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BSL
+import Data.Text (Text)
+import Data.Text.Encoding qualified as TE
+import Network.HTTP.Types qualified as HT
+import Network.Wai qualified as Wai
+import Network.Wai.Test
+  ( SRequest (..)
+  , SResponse (..)
+  , defaultRequest
+  , setPath
+  )
+import Test.Hspec (expectationFailure, shouldBe)
+
+withTestApp :: Config -> (BootedApp -> IO [LogEntry] -> IO a) -> IO a
+withTestApp cfg action = do
+  let testApp =
+        app
+          { dbOpener      = Just sqliteInMemory
+          , migrationsDir = Just "migrations"
+          }
+  (logger, readLogs) <- mkMemoryLogger Debug
+  withBootedAppWith testApp cfg logger (\booted -> action booted readLogs)
+
+getReq :: BS.ByteString -> SRequest
+getReq pathBs = SRequest (setPath defaultRequest pathBs) ""
+
+jsonReq :: ToJSON a => BS.ByteString -> BS.ByteString -> a -> SRequest
+jsonReq verb pathBs payload =
+  SRequest
+    ( (setPath defaultRequest pathBs)
+        { Wai.requestMethod = verb
+        , Wai.requestHeaders =
+            [ ("Content-Type", "application/json")
+            , ("Origin", "http://localhost:5173")
+            ]
+        }
+    )
+    (encode payload)
+
+authedJsonReq :: ToJSON a => Text -> BS.ByteString -> BS.ByteString -> a -> SRequest
+authedJsonReq token verb pathBs payload =
+  let SRequest req body = jsonReq verb pathBs payload
+   in SRequest
+        req { Wai.requestHeaders = ("Authorization", "Bearer " <> TE.encodeUtf8 token) : Wai.requestHeaders req }
+        body
+
+expectStatus :: Int -> SResponse -> IO ()
+expectStatus expected res = HT.statusCode (simpleStatus res) `shouldBe` expected
+
+decodeJsonBody :: FromJSON a => SResponse -> IO a
+decodeJsonBody res = case eitherDecode (simpleBody res) of
+  Left err  -> expectationFailure ("Failed to decode JSON body: " <> err <> "\nRaw: " <> show (simpleBody res))
+  Right val -> pure val
+```
+
+## Full CRUD Lifecycle Integration Test
+
+With those helpers in place, an entire CRUD + validation + CORS + pagination + logging test reads like a clear specification:
+
+```haskell
+module TodoApi.IntegrationSpec (spec) where
+
+import Ask
+import Data.Aeson (Value, object, (.=))
+import Data.Text qualified as T
+import Network.Wai.Test (SResponse (..), runSession, srequest)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy)
+import TestHelpers
+import TodoApi.Domain.Todo (CreateTodoInput (..), Todo (..), UpdateTodoInput (..))
+
+spec :: Spec
+spec = describe "TodoApi HTTP E2E" $ do
+  it "handles validation 422, CRUD, query filtering, CORS, and structured logs" $
+    withTestApp emptyConfig $ \booted readLogs -> do
+      runSession
+        ( do
+            -- 1. Validation failure returns 422 with CORS header intact
+            let tooLong = T.replicate 501 "a"
+            res422 <- srequest (jsonReq "POST" "/api/v1/todos" (CreateTodoInput " " (Just tooLong)))
+            liftIO $ expectStatus 422 res422
+            liftIO $ lookup "Access-Control-Allow-Origin" (simpleHeaders res422) `shouldBe` Just "*"
+
+            -- 2. Create -> 201 Created
+            res201 <- srequest (jsonReq "POST" "/api/v1/todos" (CreateTodoInput "  Ship docs  " (Just "  v0.1  ")))
+            liftIO $ expectStatus 201 res201
+            createdTodo <- liftIO (decodeJsonBody @Todo res201)
+            let expected = Todo {id = 1, title = "Ship docs", description = Just "v0.1", completed = False}
+            liftIO $ createdTodo `shouldBe` expected
+
+            -- 3. Filtered index -> 200 OK; invalid boolean -> 400 BAD_REQUEST
+            resList <- srequest (getReq "/api/v1/todos?completed=false")
+            liftIO $ expectStatus 200 resList
+            items <- liftIO (decodeJsonBody @[Todo] resList)
+            liftIO $ items `shouldBe` [expected]
+
+            resBadQuery <- srequest (getReq "/api/v1/todos?completed=maybe")
+            liftIO $ expectStatus 400 resBadQuery
+
+            -- 4. Partial PATCH update -> 200 OK
+            resPatch <- srequest (jsonReq "PATCH" "/api/v1/todos/1" (UpdateTodoInput Nothing Nothing (Just True)))
+            liftIO $ expectStatus 200 resPatch
+            patched <- liftIO (decodeJsonBody @Todo resPatch)
+            liftIO $ patched.completed `shouldBe` True
+
+            -- 5. DELETE -> 204 No Content, subsequent GET -> 404 Not Found
+            resDel <- srequest (SRequest (setPath defaultRequest "/api/v1/todos/1") { Wai.requestMethod = "DELETE" } "")
+            liftIO $ expectStatus 204 resDel
+
+            resGone <- srequest (getReq "/api/v1/todos/1")
+            liftIO $ expectStatus 404 resGone
+        )
+        booted.waiApp
+
+      entries <- readLogs
+      any (\e -> e.message == "Todo created") entries `shouldSatisfy` id
+      any (\e -> e.message == "Todo updated") entries `shouldSatisfy` id
+      any (\e -> e.message == "Todo deleted") entries `shouldSatisfy` id
+```
+
+## Testing Authentication, Authorization, and Expired Tokens
+
+Sign deterministic HS256 JWTs in your tests using `signJwtHs256` against a secret supplied via `configFromList`:
+
+```haskell
+describe "Protected Admin Endpoints" $ do
+  let testSecret = "test-secret-with-at-least-32-bytes-entropy!"
+      testCfg    = configFromList [("JWT_SECRET", testSecret)]
+      mkToken role expTs =
+        signJwtHs256 (TE.encodeUtf8 testSecret) JwtClaims
+          { subject   = "1"
+          , issuedAt  = 1700000000
+          , expiresAt = expTs
+          , issuer    = Just "books-api"
+          , custom    = Map.fromList [("role", String role)]
+          }
+
+  it "returns 401 without token, 401 when expired, 403 for members, and 200 for admins" $
+    withTestApp testCfg $ \booted _ ->
+      runSession
+        ( do
+            let memberTok  = mkToken "member" 2500000000
+                adminTok   = mkToken "admin"  2500000000
+                expiredTok = mkToken "admin"  1600000000
+
+            -- Missing token -> 401
+            r1 <- srequest (getReq "/api/v1/admin/stats")
+            liftIO $ expectStatus 401 r1
+
+            -- Expired token -> 401
+            r2 <- srequest (authedGet "/api/v1/admin/stats" expiredTok)
+            liftIO $ expectStatus 401 r2
+
+            -- Member role -> 403 Forbidden
+            r3 <- srequest (authedGet "/api/v1/admin/stats" memberTok)
+            liftIO $ expectStatus 403 r3
+
+            -- Admin role -> 200 OK
+            r4 <- srequest (authedGet "/api/v1/admin/stats" adminTok)
+            liftIO $ expectStatus 200 r4
+        )
+        booted.waiApp
+```
+
+## Testing CORS Preflight, `405 Allow`, and `HEAD` Requests
+
+Verify protocol-level behaviors directly through `runSession`:
+
+- **CORS preflight `OPTIONS`**: Send an `OPTIONS` request carrying `Origin` and `Access-Control-Request-Method: POST`; assert status `204`, `Access-Control-Allow-Origin`, and `Access-Control-Allow-Methods`.
+- **`405 Method Not Allowed`**: Send `DELETE /api/v1/health`; assert status `405` and verify the `Allow` response header contains `"GET"`.
+- **Automatic `HEAD` fallback**: Send `HEAD /api/v1/health`; assert status `200`, `Content-Type: application/json; charset=utf-8`, and an empty `simpleBody` (`""`).
+
+## Testing Pagination, Rate Limits, Compression, and Body Limits
+
+### Paginated Endpoints
+
+Decode `simpleBody res` directly as `Paginated Book` via `decodeJsonBody @(Paginated Book) res`, then assert `length paged.items`, `paged.meta.currentPage`, `paged.meta.total`, `paged.meta.lastPage`, `paged.meta.hasNext`, and `paged.meta.hasPrev`. Also verify that `?page=0` returns `400` and `?per_page=999` clamps cleanly to `100`.
+
+### Rate Limiting (`429`)
+
+Instantiate `newRateLimitMiddleware (defaultRateLimitConfig {maxRequests = 2, windowSeconds = 60})`, attach it to your test `AskApp`, send three requests with identical `X-Real-IP` headers inside `runSession`, and assert:
+
+- Request 1: `200`, `X-RateLimit-Remaining: 1`
+- Request 2: `200`, `X-RateLimit-Remaining: 0`
+- Request 3: `429`, `X-RateLimit-Remaining: 0`, and `Retry-After` present.
+
+### Payload Size Limits (`413 PAYLOAD_TOO_LARGE`)
+
+Pass `configFromList [("MAX_BODY_BYTES", "64")]` into `withTestApp`, POST a 200-byte JSON body, and verify Ask immediately aborts with HTTP `413` and `"code": "PAYLOAD_TOO_LARGE"`.
+
+### Boot-Time `requireDependency` and `ServerConfig` Verification
+
+You can also test startup invariants without firing HTTP requests at all:
+
+- **Verify `ServerConfig` env overrides**: Inspect `booted.serverConfig.port`, `booted.serverConfig.maxBodyBytes`, and `booted.serverConfig.debugMode` directly inside the `withBootedAppWith` callback.
+- **Verify boot-time dependency checks fail fast**: Call `try @ContainerError (withBootedAppWith brokenApp emptyConfig mkNoopLogger (\_ -> pure ()))` and assert `Left (MissingDependency "...")`.
+
+<Callout variant="tip">
+  Combine these HTTP integration tests with [Property-Based Testing](/docs/property-testing) to fuzz your validators, query parsers, and JSON serializers against hundreds of edge-case inputs automatically.
+</Callout>

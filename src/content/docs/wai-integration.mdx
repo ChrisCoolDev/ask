@@ -1,0 +1,169 @@
+---
+title: WAI & Warp Internals
+section: Digging Deeper
+description: Work directly with Ask's WAI adapters, ServerConfig, Warp settings, external WAI middlewares, native TLS with warp-tls, and standalone ask-http microservices.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Ask is built directly on Haskell's standard **Web Application Interface (WAI)** and the **Warp** HTTP/1.1 & HTTP/2 server (`Ask.Http.Server`). While `configureApp` and `runApp` cover the vast majority of production APIs cleanly, Ask intentionally never hides or locks away the underlying WAI layer.
+
+Every bridge function between Ask and WAI is publicly exported so you can:
+
+- Wrap a booted Ask application with existing WAI middlewares from Hackage (such as Prometheus metrics, static file serving, or request throttling).
+- Mount an Ask router inside a larger multi-framework WAI application (for example alongside a legacy Servant or Yesod app during an incremental migration).
+- Serve native TLS directly from Warp using `warp-tls`.
+- Run `ask-http` completely standalone without `Ask.Application` or `Container`.
+
+## `ServerConfig` and `warpSettingsFromConfig`
+
+All low-level HTTP server tuning parameters live in `ServerConfig`:
+
+```haskell
+data ServerConfig = ServerConfig
+  { host                    :: !String
+  , port                    :: !Int
+  , maxBodyBytes            :: !Int
+  , requestTimeoutSeconds   :: !Int
+  , gracefulShutdownTimeout :: !Int
+  , debugMode               :: !Bool
+  , exceptionHandler        :: !(Maybe ExceptionHandler)
+  }
+```
+
+`defaultServerConfig` initializes safe production defaults:
+
+| Field | Default Value | Environment Override |
+| --- | --- | --- |
+| `host` | `"*"` (binds IPv4/IPv6 wildcard) | `APP_HOST` |
+| `port` | `8080` | `APP_PORT` |
+| `maxBodyBytes` | `1048576` (1 MiB) | `MAX_BODY_BYTES` |
+| `requestTimeoutSeconds` | `30` seconds | `REQUEST_TIMEOUT_SECONDS` |
+| `gracefulShutdownTimeout` | `15` seconds | `GRACEFUL_SHUTDOWN_TIMEOUT` |
+| `debugMode` | `False` | `APP_DEBUG` |
+| `exceptionHandler` | `Nothing` (uses `defaultExceptionHandler debugMode`) | Configured via `useExceptionHandler` |
+
+### Translating to Warp (`warpSettingsFromConfig`)
+
+`warpSettingsFromConfig :: ServerConfig -> Warp.Settings` builds a production Warp configuration:
+
+1. Sets the listening port (`Warp.setPort cfg.port`) and bind host preference (`Warp.setHost (fromString cfg.host)`).
+2. Sets Warp's connection/slowloris timeout (`Warp.setTimeout cfg.requestTimeoutSeconds`).
+3. Sets Warp's graceful connection drain window (`Warp.setGracefulShutdownTimeout (Just cfg.gracefulShutdownTimeout)`).
+4. On POSIX platforms (Linux and macOS), installs one-shot `SIGTERM` and `SIGINT` signal handlers via `Warp.setInstallShutdownHandler` so receiving a stop signal immediately closes the listening socket and drains active requests before returning cleanly.
+
+You can further customize any Warp option (such as `Warp.setServerName`, `Warp.setOnException`, or `Warp.setHTTP2Disabled`) by composing Warp setters right on top of `warpSettingsFromConfig`:
+
+```haskell
+let baseSettings = warpSettingsFromConfig booted.serverConfig
+    customSettings =
+      Warp.setServerName "books-api"
+        . Warp.setFdCacheDuration 10
+        $ baseSettings
+```
+
+## Converting an Ask Router to `Wai.Application`
+
+`Ask.Http.Server` exports two converters that turn any Ask `Router env` and middleware stack into a standard `Network.Wai.Application`:
+
+```haskell
+toWaiApplicationWith ::
+  ServerConfig ->
+  env ->
+  [Middleware env] ->
+  Router env ->
+  Wai.Application
+
+toWaiApplication ::
+  env ->
+  [Middleware env] ->
+  Router env ->
+  Wai.Application
+```
+
+Notice that both converters are polymorphic in `env`: you can supply Ask's `Container` or your own custom compile-time environment record.
+
+## Wrapping a Booted Ask App with External WAI Middlewares
+
+The cleanest way to integrate third-party WAI middlewares (from `wai-extra`, `wai-middleware-prometheus`, `wai-middleware-static`, or `wai-websockets`) while keeping Ask's `.env` loading, `fast-logger`, database pool brackets, migrations, and container wiring is calling `withBootedApp` in `app/Main.hs`:
+
+```haskell
+module Main (main) where
+
+import Ask
+import BooksApi.App (app)
+import Network.Wai.Handler.Warp qualified as Warp
+import Network.Wai.Middleware.Static (addBase, staticPolicy)
+
+main :: IO ()
+main = withBootedApp app $ \booted -> do
+  let settings = warpSettingsFromConfig booted.serverConfig
+      -- Serve static assets from ./public before falling through to Ask's router
+      wrappedWai = staticPolicy (addBase "public") booted.waiApp
+  Warp.runSettings settings wrappedWai
+```
+
+Because `withBootedApp` wraps `Warp.runSettings` inside its resource `bracket`s, pressing `Ctrl+C` or sending `SIGTERM` still drains Warp, closes `DbHandle`, and flushes `fast-logger` cleanly.
+
+### Mounting an Ask Sub-Application Inside Another WAI Server
+
+If you are migrating an existing WAI application (for example Servant or Scotty) incrementally to Ask, you can dispatch requests matching `/api/v2/*` to `booted.waiApp` while forwarding legacy routes to your existing `Wai.Application`:
+
+```haskell
+combinedWai :: Wai.Application -> Wai.Application -> Wai.Application
+combinedWai askApp legacyApp req respond =
+  case Wai.pathInfo req of
+    ("api" : "v2" : _) -> askApp req respond
+    _                  -> legacyApp req respond
+```
+
+## Serving Direct TLS with `warp-tls`
+
+In most deployments, TLS terminates at Nginx, Caddy, Envoy, or a cloud load balancer. When deploying an internal service that requires direct end-to-end TLS inside Haskell, add `warp-tls` to your `.cabal` `build-depends` and hand `booted.waiApp` to `runTLS`:
+
+```haskell
+import Ask
+import BooksApi.App (app)
+import Network.Wai.Handler.WarpTLS (runTLS, tlsSettings)
+
+main :: IO ()
+main = withBootedApp app $ \booted -> do
+  let tls = tlsSettings "/etc/certs/fullchain.pem" "/etc/certs/privkey.pem"
+      settings = warpSettingsFromConfig booted.serverConfig
+  runTLS tls settings booted.waiApp
+```
+
+## Running `ask-http` Standalone Without `Ask.Application`
+
+For tiny stateless proxies, webhook receivers, or embedded diagnostic servers that do not need `Ask.Application`, `Container`, or `ask-db`, depend only on `ask-core` and `ask-http` and call `runServer` or `runServerWith` directly:
+
+```haskell
+module Main (main) where
+
+import Ask.Core (LogFormat (..), LogLevel (..), withFastLogger)
+import Ask.Http
+
+main :: IO ()
+main =
+  withFastLogger LogText Info $ \logger -> do
+    let router = buildRouter $ do
+          get "/ping" (\_ -> text 200 "pong")
+        cfg = defaultServerConfig { port = 8080 }
+    runServerWith cfg logger defaultMiddlewares router
+```
+
+Here, `logger` itself serves as the `env` (because `Has Logger Logger` holds via `getDep = id`), so `requestLoggerMiddleware` and `logInfo` work out of the box with zero container setup.
+
+## Low-Level Request and Response Translators
+
+`Ask.Http.Server` also exports the individual WAI conversion functions for custom adapters, proxies, or specialized unit tests:
+
+- **`fromWaiRequestLazy :: Int -> Wai.Request -> IO (Either HttpError Request)`**: Translates a `Wai.Request` lazily without reading body chunks upfront, enforcing `maxBodyBytes` only when a handler calls `readBody`, `jsonBody`, or `streamBody`.
+- **`fromWaiRequestLazyWith :: Int -> Maybe ExceptionHandler -> Wai.Request -> IO (Either HttpError Request)`**: Same as `fromWaiRequestLazy`, also attaching the active `ExceptionHandler` into `RequestAttributes` for `corsMiddleware`.
+- **`fromWaiRequest :: Int -> Wai.Request -> IO (Either HttpError Request)`**: Eagerly buffers the request body up to `maxBodyBytes`, returning `Left (HttpError 413 ...)` if exceeded.
+- **`toWaiResponse :: Response -> Wai.Response`**: Translates an Ask `Response` onto `Wai.responseBuilder` (`StreamBuilder`), `Wai.responseStream` (`StreamChunks`), `Wai.responseFile` (`StreamFile`), or `Wai.responseLBS` (buffered / empty).
+
+<Callout variant="tip">
+  In integration tests, `booted.waiApp` is a genuine `Wai.Application`, meaning it works seamlessly with `Network.Wai.Test` (`runSession`, `srequest`) without opening any TCP ports. See [HTTP Tests](/docs/http-tests) for complete examples.
+</Callout>

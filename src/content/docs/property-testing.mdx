@@ -1,0 +1,160 @@
+---
+title: Property-Based Testing
+section: Testing
+description: Verify invariants across hundreds of generated inputs using QuickCheck with Ask's Validation, QueryBuilder, FromParam, and JWT modules.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Example-based Hspec unit tests (`it "rejects empty titles" ...`) verify specific scenarios you remember to write down. **Property-based testing** with **QuickCheck** takes testing a step further: you describe general mathematical invariants that must hold for *all* inputs, and QuickCheck generates hundreds of randomized inputs (including edge cases like empty strings, Unicode characters, SQL wildcards `%` and `_`, quotes `"`, negative numbers, and extreme `Int64` boundaries) and automatically shrinks any failing counterexample to the smallest possible input.
+
+Ask's clean separation of pure domain logic (`Ask.Validation`, `FromParam`, `ToSqlValue`/`FromSqlValue`, `renderSelect`/`escapeLikePattern`, `signJwtHs256`/`verifyJwtHs256`, `paginateList`) makes property testing extraordinarily effective.
+
+## Setting Up QuickCheck with Hspec
+
+Add `QuickCheck` to your `.cabal` `test-suite` `build-depends` (Hspec re-exports `Test.Hspec.QuickCheck.prop` directly once `QuickCheck` is available):
+
+```ini
+test-suite books-api-test
+  import:         warnings
+  type:           exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is:        Spec.hs
+  build-depends:
+    , aeson
+    , ask
+    , base          >=4.18 && <4.22
+    , books-api
+    , hspec         >=2.10 && <2.12
+    , QuickCheck    >=2.14 && <2.16
+    , text
+    , time
+```
+
+## Proving Validation Invariants
+
+Validators in `ask-validation` are pure functions returning `Validation ValidationErrors a`. You can prove three powerful properties across all generated inputs:
+
+1. Valid inputs within bounds always produce `Success`.
+2. Invalid multi-field inputs always accumulate **every** failing field rather than short-circuiting.
+3. `optionalField` always succeeds on `Nothing`.
+
+```haskell
+module BooksApi.PropertySpec (spec) where
+
+import Ask
+import BooksApi.Domain.Book (CreateBookInput (..), validateCreateBook)
+import Data.Text (Text)
+import Data.Text qualified as T
+import Test.Hspec (Spec, describe)
+import Test.Hspec.QuickCheck (prop)
+import Test.QuickCheck (Arbitrary (..), Gen, chooseInt, elements, forAll, vectorOf)
+
+genValidTitle :: Gen Text
+genValidTitle = do
+  len <- chooseInt (2, 100)
+  chars <- vectorOf len (elements (['a' .. 'z'] <> ['A' .. 'Z'] <> ['0' .. '9']))
+  pure (T.pack chars)
+
+spec :: Spec
+spec = describe "Domain & Framework Properties" $ do
+  prop "validateCreateBook succeeds for any non-blank title of length 2..100 and positive authorId" $
+    forAll genValidTitle $ \validTitle ->
+      forAll (chooseInt (1, 1000000)) $ \aid ->
+        let inp = CreateBookInput {title = validTitle, authorId = fromIntegral aid}
+         in isSuccess (validateCreateBook inp)
+
+  prop "validateCreateBook accumulates both title and authorId errors simultaneously" $
+    forAll (chooseInt (-1000, 0)) $ \badId ->
+      let inp = CreateBookInput {title = "   ", authorId = fromIntegral badId}
+       in case validateCreateBook inp of
+            Success _    -> False
+            Failure errs ->
+              not (null (errorsFor "title" errs))
+                && not (null (errorsFor "authorId" errs))
+```
+
+## Round-Trip Properties (JSON, SQL Codecs, `FromParam`, and JWT)
+
+Round-trip testing (`decode (encode x) == Just x`) catches subtle serialization asymmetries that manual tests routinely miss.
+
+### `ToSqlValue` and `FromSqlValue` Round-Trips
+
+```haskell
+import Data.Int (Int64)
+
+prop "Int64 round-trips losslessly through SqlValue" $ \(n :: Int64) ->
+  fromSqlValue (toSqlValue n) == Right n
+
+prop "Maybe Text round-trips through SqlValue (Nothing <-> SqlNull)" $ \(mStr :: Maybe String) ->
+  let mTxt = T.pack <$> mStr
+   in fromSqlValue (toSqlValue mTxt) == Right mTxt
+```
+
+### `FromParam` Round-Trips
+
+```haskell
+prop "Int64 round-trips through Text and FromParam" $ \(n :: Int64) ->
+  parseParam @Int64 (T.pack (show n)) == Right n
+```
+
+### HS256 JWT Sign and Verify Round-Trip
+
+```haskell
+import Data.ByteString.Char8 qualified as BS8
+import Data.Map.Strict qualified as Map
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
+
+prop "signJwtHs256 and verifyJwtHs256 round-trip any non-empty subject before expiry" $
+  forAll genValidTitle $ \sub ->
+    let secret = BS8.pack "property-test-secret-key"
+        cfg    = defaultJwtConfig secret
+        nowSec = 1700000000
+        claims = JwtClaims
+          { subject   = sub
+          , issuedAt  = nowSec
+          , expiresAt = nowSec + 3600
+          , issuer    = Nothing
+          , custom    = Map.empty
+          }
+        tok = signJwtHs256 secret claims
+     in verifyJwtHs256 cfg (posixSecondsToUTCTime (fromIntegral nowSec)) tok == Right claims
+```
+
+## Fuzzing `QueryBuilder` SQL Safety Invariants
+
+Because `renderSelect`, `renderUpdate`, `renderDelete`, `quoteIdent`, and `escapeLikePattern` are pure functions, QuickCheck can fuzz them with arbitrary Unicode strings, SQL injection attempts (`'; DROP TABLE books; --`), quotes `"`, `%`, and `_`:
+
+```haskell
+import Data.Function ((&))
+
+prop "renderSelect SQLite placeholder count always equals parameter list length" $
+  \(ids :: [Int64]) (rawSearch :: String) ->
+    let needle = T.pack rawSearch
+        q = fromTable "books"
+              & selectCols ["id", "title"]
+              & whereIn "id" ids
+              & whereContains "title" needle
+        (sql, params) = renderSelect SqliteDialect q
+     in T.count "?" sql == length params
+
+prop "quoteIdent always wraps identifiers in double quotes with no unescaped inner quotes" $
+  \(raw :: String) ->
+    let quoted = quoteIdent (T.pack raw)
+     in T.head quoted == '"' && T.last quoted == '"'
+
+prop "paginateList preserves total item count and valid page bounds" $
+  \(xs :: [Int]) ->
+    forAll (chooseInt (1, 10)) $ \p ->
+      forAll (chooseInt (1, 25)) $ \pp ->
+        let req   = PageRequest {page = p, perPage = pp}
+            paged = paginateList req xs
+         in paged.meta.total == fromIntegral (length xs)
+              && paged.meta.lastPage >= 1
+              && length paged.items <= pp
+```
+
+<Callout variant="tip">
+  By default, QuickCheck runs 100 generated test cases per `prop`. In CI, pass `--test-options='--qc-max-success=500'` to `cabal test` to stress-test your validators, codecs, and SQL renderers against 500 randomized inputs per property.
+</Callout>

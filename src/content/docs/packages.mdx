@@ -1,0 +1,144 @@
+---
+title: Packages
+section: Prologue
+description: Complete architectural guide to all eight packages in the Ask ecosystem, their exposed modules, dependency boundaries, and standalone adoption patterns.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Ask is published on Hackage as a cohesive family of eight modular packages rather than a single monolithic library. Most applications only need to declare two library dependencies in their `.cabal` file: the umbrella `ask` package and one database driver (`ask-db-sqlite` or `ask-db-postgres`), while installing `ask-cli` globally to scaffold and manage projects.
+
+Dividing the framework along strict layer boundaries brings three concrete engineering benefits:
+
+1. **Faster incremental compilation**: Changes in database drivers never force recompilation of HTTP modules, and stateless HTTP projects never compile SQL drivers at all.
+2. **Independent adoption in existing codebases**: Every foundational package (`ask-core`, `ask-validation`, `ask-db`, `ask-http`) is usable on its own. You can adopt `ask-validation` inside an existing Servant API, or use `ask-db` and `ask-db-postgres` inside a CLI worker without pulling in Warp.
+3. **Zero circular coupling**: Each package depends strictly downward in a directed acyclic graph, keeping module interfaces clean, predictable, and easy to audit.
+
+## Package Dependency Matrix
+
+| Package | Internal Ask Dependencies | Primary Responsibility | Typical Consumer |
+| --- | --- | --- | --- |
+| `ask-core` | None | `AskM`, `Has`, `Container`, `Config`, `Logger`, `HttpError`, `Pagination` | All Ask packages and libraries |
+| `ask-validation` | `ask-core` | Applicative `Validation`, built-in `Rule`s, `validateOrAbort` | DTO modules and HTTP handlers |
+| `ask-db` | `ask-core` | `DbHandle`, `DbConnection`, `TxRegistry`, `QueryBuilder`, `Migration` | Repositories and DB drivers |
+| `ask-db-sqlite` | `ask-core`, `ask-db` | SQLite WAL pool, prepared cache, `sqliteFromEnv`, `sqliteInMemory` | `App.hs` and test suites |
+| `ask-db-postgres` | `ask-core`, `ask-db` | `libpq` connection pool, OID codec, `postgresFromEnv` | `App.hs` in production APIs |
+| `ask-http` | `ask-core`, `ask-validation` | Segment Trie `Router`, `Request`, `Response`, middleware, JWT, OpenAPI, Warp | Stateless APIs and `ask` |
+| `ask` | `ask-core`, `ask-validation`, `ask-http`, `ask-db` | Umbrella re-export (`Ask`) and `Ask.Application` lifecycle builder | Full Ask applications |
+| `ask-cli` | None (standalone executable) | `ask` CLI generator, `.cabal` module sync, dev/build/routes wrappers | Installed globally via Cabal |
+
+Notice that `ask-http` intentionally has **no** dependency on `ask-db`. Likewise, the umbrella `ask` package intentionally depends on `ask-db` (the driver-agnostic interface) without depending on either `ask-db-sqlite` or `ask-db-postgres`. This means a PostgreSQL production service never links SQLite, and a SQLite service never requires `libpq` headers on the build machine.
+
+## Typical `.cabal` Dependency Profiles
+
+### Standard SQLite API
+
+```ini
+build-depends:
+  base          >= 4.18 && < 4.22,
+  aeson         >= 2.1  && < 2.3,
+  ask           >= 0.1  && < 0.2,
+  ask-db-sqlite >= 0.1  && < 0.2,
+  text          >= 2.0  && < 2.2
+```
+
+### PostgreSQL Production API with SQLite In-Memory Tests
+
+A very common pattern is keeping your main `library` free of SQLite while adding `ask-db-sqlite` solely to your `test-suite` stanza (or testing directly against a dedicated PostgreSQL test database):
+
+```ini
+library
+  build-depends:
+    base            >= 4.18 && < 4.22,
+    aeson           >= 2.1  && < 2.3,
+    ask             >= 0.1  && < 0.2,
+    ask-db-postgres >= 0.1  && < 0.2,
+    text            >= 2.0  && < 2.2
+
+test-suite books-api-test
+  type: exitcode-stdio-1.0
+  build-depends:
+    base          >= 4.18 && < 4.22,
+    ask           >= 0.1  && < 0.2,
+    ask-db-sqlite >= 0.1  && < 0.2,
+    books-api,
+    hspec,
+    wai-extra
+```
+
+### Stateless HTTP Gateway or Proxy (No Database)
+
+If your service only proxies upstream APIs or serves computed JSON without a SQL database, you can either depend on `ask` (omitting `useDatabase`) or depend directly on `ask-http`, `ask-core`, and `ask-validation`:
+
+```ini
+build-depends:
+  base           >= 4.18 && < 4.22,
+  ask-core       >= 0.1  && < 0.2,
+  ask-validation >= 0.1  && < 0.2,
+  ask-http       >= 0.1  && < 0.2
+```
+
+## Detailed Package Reference
+
+### `ask` (Umbrella Package)
+
+The `ask` package is the single import entry point for standard Ask applications. It exposes two modules:
+
+- **`Ask`**: Re-exports the complete public surface of `Ask.Core`, `Ask.Validation`, `Ask.Http`, `Ask.Db`, and `Ask.Application`, plus `askVersion :: String`. In application modules (`Domain`, `Repositories`, `Services`, `Controllers`, `Providers`, `Routes`), a single `import Ask` provides almost everything you need.
+- **`Ask.Application`**: Implements the declarative application builder (`AskApp`, `AppBuilder`, `BootedApp`, `ServiceProvider`, `emptyProvider`, `configureApp`, `defaultAskApp`), server and middleware combinators, database and migration wiring (`useDatabase`, `useMigrationsDir`, `disableAutoMigrations`), dependency checks (`requireDependency`), route registration (`useRoutes`, `useRoutesWith`, `compiledRouter`, `formatRoutesTable`, `printRoutes`), and lifecycle runners (`withBootedApp`, `withBootedAppWith`, `runApp`).
+
+### `ask-core` (Foundation Layer)
+
+`ask-core` contains the core primitives shared across the entire ecosystem and carries minimal external dependencies (`aeson`, `bytestring`, `containers`, `fast-logger`, `text`, `time`, `transformers`, `unliftio-core`):
+
+- **`Ask.Core.Monad`**: Defines `AskM env a` (`newtype` wrapping `ReaderT env IO a`), `runAskM`, `withEnv`, and `MonadUnliftIO` for safe exception handling and `bracket` resource management inside handlers.
+- **`Ask.Core.DI`**: Defines the compile-time `Has dep env` typeclass (`getDep`), `inject`, and `injectWith` for polymorphic functions that require a capability without committing to a concrete environment type.
+- **`Ask.Core.Container`**: Implements the `TypeRep`-indexed runtime `Container`, `ContainerBuilder` (`singleton`, `provide`, `resolveIn`, `tryResolveIn`, `buildContainer`), `App` (`AskM Container`), `resolve`, `tryResolve`, `resolveDepIO`, and startup validation (`DependencyCheck`, `requireDep`, `validateContainer`, `validateContainerIO`).
+- **`Ask.Core.Config`**: Provides `.env` parsing (`parseDotEnv`), merged environment loading (`loadConfig`, `loadConfigFromFile`), in-memory test constructors (`emptyConfig`, `configFromList`, `configFromMap`), raw lookups (`lookupEnv`), and typed getters (`getText`, `getTextOr`, `getInt`, `getIntOr`, `getBool`, `getBoolOr`, `configRequired`).
+- **`Ask.Core.Logger`**: Defines the `Logger` handle, `LogLevel` (`Debug`, `Info`, `Warn`, `Error`), `LogFormat` (`LogText`, `LogJson`), `LogEntry`, `newUtcTimeCache`, `withFastLogger`, `newFastLogger`, `mkLogger`, `mkMemoryLogger`, `mkNoopLogger`, `writeLog`, and `AskM` helpers (`logDebug`, `logInfo`, `logWarn`, `logError`, and their `*Fields` variants).
+- **`Ask.Core.Error`**: Defines `HttpError`, `defaultErrorCode`, `mkHttpError`, `abort`, `abortBadRequest`, `abortUnauthorized`, `abortForbidden`, `abortNotFound`, `abortConflict`, `abortUnprocessable`, `abortTooManyRequests`, `abortInternal`, `orAbort`, `orAbortNotFound`, `eitherAbort`, `tryHttpError`, and `catchHttpError`.
+- **`Ask.Core.Pagination`**: Defines `PaginationConfig` (`defaultPaginationConfig` with 15 default per-page and 100 max per-page), `PageRequest`, `PageMeta`, `Paginated`, `mkPageRequest`, `mkPaginated`, and `paginateList`.
+
+### `ask-validation` (Applicative Validation)
+
+`ask-validation` is a lightweight, self-contained package for accumulating DTO and input validation errors:
+
+- **`Ask.Validation.Types`**: Exports `Validation` (`Failure` / `Success`), `ValidationErrors`, `Rule`, `prefixErrors`, `errorsFor`, and `toEither`.
+- **`Ask.Validation.Rules`**: Exports composable rules (`notBlank`, `minLength`, `maxLength`, `lengthBetween`, `email`, `startsWith`, `endsWith`, `minValue`, `maxValue`, `between`, `positive`, `nonNegative`, `oneOf`, `nonEmptyList`, `minItems`, `maxItems`, `custom`, `withMessage`).
+- **`Ask.Validation.Runner`**: Exports `field`, `requiredField`, `optionalField`, `nested`, `validateOrAbort`, and `validateOrAbortWith`.
+
+### `ask-http` (HTTP Engine and Middleware)
+
+`ask-http` builds the full HTTP server, routing, middleware, security, JWT, and OpenAPI layers on top of WAI and Warp:
+
+- **`Ask.Http.Router`**: Segment Trie `Router`, `RouteBuilder`, `buildRouter`, `matchRoute`, `listRoutes`, `RouteInfo`, `HttpMethod`, verb helpers (`get`, `post`, `put`, `patch`, `delete`, `options`, `head_`), `group`, `useMiddleware`, `withMiddlewares`, `ResourceController`, `emptyResource`, and `apiResource`.
+- **`Ask.Http.Request`**: `Request`, lazy `BodyStream`, `FromParam`, `requireParam`, `param`, `queryParam`, `queryParamAs`, `header`, `bearerToken`, `jsonBody`, `validatedJsonBody`, `readBody`, `readBodyWithLimit`, `streamBody`, `streamBodyWithLimit`, `saveBodyToFile`, `pageRequest`, and typed `RequestAttributes` (`withAttribute`, `attribute`, `requireAttribute`, `deleteAttribute`).
+- **`Ask.Http.Response`**: `Response`, `ResponseStreamBody`, `emptyResponse`, `noContentResponse`, `jsonResponse`, `textResponse`, `streamResponse`, `sseResponse`, `fileResponse`, `fileRangeResponse`, `AskM` helpers (`ok`, `created`, `json`, `text`, `noContent`, `stream`, `sse`, `sendFile`), and response modifiers (`withHeader`, `withStatus`, `withContentType`).
+- **`Ask.Http.Middleware`**: `Handler`, `Middleware`, `applyMiddlewares`, `CorsConfig`, `defaultCorsConfig`, `corsMiddleware`, `requestLoggerMiddleware`, `bearerAuthMiddleware`, `exceptionHandlerMiddleware`, and `defaultMiddlewares`.
+- **`Ask.Http.Security`**: `SecurityHeadersConfig`, `defaultSecurityHeadersConfig`, `securityHeadersMiddleware`, `RateLimitConfig`, `defaultRateLimitConfig`, `defaultRateLimitKey`, `newRateLimitMiddleware`, `CompressionConfig`, `defaultCompressionConfig`, and `compressionMiddleware`.
+- **`Ask.Http.Jwt`**: `JwtConfig`, `defaultJwtConfig`, `JwtClaims`, `signJwtHs256`, `verifyJwtHs256`, and `jwtAuthMiddleware` backed by `crypton` HMAC-SHA256 and `ram` constant-time equality.
+- **`Ask.Http.OpenApi`**: `OpenApiInfo`, `defaultOpenApiInfo`, `generateOpenApiSpec`, `openApiJsonHandler`, and `swaggerUiHandler`.
+- **`Ask.Http.ExceptionHandler` and `Ask.Http.Server`**: `ExceptionHandler`, `defaultExceptionHandler`, `ServerConfig`, `defaultServerConfig`, `warpSettingsFromConfig`, `toWaiApplicationWith`, `fromWaiRequestLazyWith`, `toWaiResponse`, and `runServerWith`.
+
+### `ask-db` (Database Abstraction)
+
+`ask-db` provides the shared persistence contracts and query engine used by every driver:
+
+- **`Ask.Db.Types`**: `SqlDialect` (`SqliteDialect`, `PostgresDialect`), `SqlValue`, `SqlRow`, `DbError`, `ToSqlValue`, `FromSqlValue`, `FromSqlRow`, and `col`.
+- **`Ask.Db.Connection`**: `DbConnection`, `DbHandle`, `TxRegistry`, `withNestedSavepoint`, `withDbConnection`, `withDbTransaction`, and `AskM` helpers (`withDb`, `inTransaction`, `dbQuery`, `dbQueryOne`, `dbExecute`).
+- **`Ask.Db.QueryBuilder`**: Fluent builders (`fromTable`, `selectCols`, `whereEq`, `whereNeq`, `whereGt`, `whereGte`, `whereLt`, `whereLte`, `whereIn`, `whereNull`, `whereNotNull`, `whereLike`, `whereContains`, `escapeLikePattern`, `orderByCol`, `limitRows`, `offsetRows`), runners (`runSelect`, `runCount`, `paginate`, `runPaginate`, `runInsert`, `runInsertReturning`, `runInsertReturningId`, `runUpdate`, `runDelete`), and pure SQL renderers (`renderSelect`, `renderCount`, `renderInsert`, `renderUpdate`, `renderDelete`).
+- **`Ask.Db.Migration`**: `Migration`, `MigrationStatus`, `parseMigrationSql`, `loadMigrationsFromDir`, `runMigrations`, `runMigrationsFromDir`, `migrationStatus`, `appliedVersions`, and `rollbackLastMigration`.
+
+### `ask-db-sqlite` and `ask-db-postgres` (Database Drivers)
+
+- **`Ask.Db.Sqlite`** (`ask-db-sqlite`): Wraps `direct-sqlite` and `resource-pool` with `SqliteConfig`, `defaultSqliteConfig`, `inMemorySqliteConfig`, `openSqliteDb`, `withSqliteDb`, `sqliteFromEnv`, `sqliteInMemory`, and `sqliteLastInsertId`.
+- **`Ask.Db.Postgres`** (`ask-db-postgres`): Wraps `postgresql-libpq` and `resource-pool` with `PostgresConfig`, `defaultPostgresConfig`, `postgresConfigFromEnv`, `openPostgresDb`, `withPostgresDb`, and `postgresFromEnv`.
+
+### `ask-cli` (Developer Tooling)
+
+`ask-cli` builds the global `ask` executable (`cabal install ask-cli`) and is never listed in your application's `build-depends`. Its internal modules (`Ask.Cli.Command`, `Ask.Cli.Naming`, `Ask.Cli.Templates`, `Ask.Cli.Generator`, `Ask.Cli.Wiring`) implement project scaffolding, vertical-slice code generation, marker-based provider and route wiring, `.cabal` `exposed-modules` synchronization, and ergonomic wrappers around `cabal build` and `cabal run`.
+
+<Callout variant="note">
+  Because database driver packages stay isolated at the edges of your application, keep `import Ask.Db.Sqlite` or `import Ask.Db.Postgres` confined to `App.hs` (and SQLite test helpers). Every `Domain`, `Repositories`, `Services`, and `Controllers` module should import `Ask` alone so your application remains portable across both SQLite and PostgreSQL.
+</Callout>

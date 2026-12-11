@@ -1,0 +1,148 @@
+---
+title: Request Lifecycle
+section: Architecture Concepts
+description: Trace every stage of an Ask application from startup, configuration, migrations, and container wiring through lazy WAI request dispatch, middleware execution, exception boundaries, and graceful shutdown.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+When operating a backend service in production, confidence comes from knowing precisely what happens between process launch and the moment bytes leave your network socket. Ask's lifecycle is deliberately small, linear, and explicit. There are no hidden global mutable registries, no reflection-driven class discovery, and no surprise background threads spawned without your knowledge.
+
+This guide walks through every phase of an Ask application: starting from `app/Main.hs`, booting configuration, loggers, databases, migrations, service providers, and the Segment Trie router, then tracing an incoming HTTP request through Warp, WAI normalization, middleware, route dispatch, exception handling, response serialization, and POSIX graceful shutdown.
+
+## Application Startup Lifecycle
+
+### 1. Entry Point and CLI Flag Inspection
+
+Every compiled Ask binary starts in `app/Main.hs` by calling `runApp app`. Before touching `.env`, the filesystem, or any database connection, `runApp` inspects command-line arguments via `System.Environment.getArgs`.
+
+If `--routes` is present anywhere in the argument list, `runApp` compiles your static route definitions via `compiledRouter app`, prints the formatted route table to `stdout` using `printRoutes`, and exits with status `0`. Because neither Warp nor `useDatabase` is initialized in this mode, `ask routes` (and `./my-api --routes` in CI) executes cleanly even when no database server is reachable.
+
+### 2. Environment Loading and `ServerConfig` Resolution
+
+During a normal startup, `runApp` calls `withBootedApp app`, which invokes `loadConfig` to parse `.env` (if present in the current working directory) and merge it with live process environment variables. Process environment variables always take precedence over `.env` values.
+
+Next, `withBootedAppWith` derives the final `ServerConfig` in two layers:
+
+1. It applies every modifier declared inside your `configureApp` block (`useHost`, `useDefaultPort`, `useMaxBodyBytes`, `useRequestTimeout`, `useGracefulShutdownTimeout`, `useServerConfig`) onto `defaultServerConfig`.
+2. It overlays environment variables (`APP_HOST`, `APP_PORT`, `APP_DEBUG`, `MAX_BODY_BYTES`, `REQUEST_TIMEOUT_SECONDS`, and `GRACEFUL_SHUTDOWN_TIMEOUT`) whenever they are set.
+
+If an integer or boolean setting is malformed (for example `APP_PORT=abc` or `APP_DEBUG=maybe`), boot fails immediately by throwing `ConfigError` before allocating pools or binding a TCP port.
+
+### 3. Logger Initialization Inside `bracket`
+
+Before opening databases or building application services, Ask determines the active `LogFormat` (`LogText` or `LogJson`) and `LogLevel` (`Debug`, `Info`, `Warn`, or `Error`) from `LOG_FORMAT`, `LOG_LEVEL`, `APP_DEBUG`, and your `AppBuilder` defaults.
+
+Ask then wraps the entire remainder of the application's lifetime inside `withFastLogger`:
+
+- It creates a 1-second cached UTC timestamp generator (`newUtcTimeCache`) so high-throughput logging never makes redundant system clock calls per request.
+- It allocates a non-blocking `fast-logger` stdout buffer (`defaultBufSize = 4096`).
+- On exit (whether clean shutdown or boot failure), `withFastLogger`'s cleanup handler calls `rmLoggerSet`, flushing every buffered log line before the process terminates.
+
+### 4. Database Opening and Automatic Migrations
+
+If you registered a database opener via `useDatabase`, `withBootedAppWith` opens the `DbHandle` inside `Control.Exception.bracket (openDb cfg) closeDbHandle`. Wrapping the handle in `bracket` guarantees that SQLite prepared statements, WAL reader connections, and PostgreSQL connection pools are always closed cleanly when the server exits or if a later boot step fails.
+
+Immediately after opening `DbHandle`, and unless you explicitly called `disableAutoMigrations`, Ask calls `runMigrationsFromDir db migrationsDir`:
+
+- It scans the migrations directory (default `"migrations"`), loads every `.sql` file in ascending lexicographical order, and ensures the `ask_migrations` tracking table exists.
+- On PostgreSQL, it acquires a transaction-scoped advisory lock (`pg_advisory_xact_lock`) so multiple replicas booting simultaneously during a rolling deployment never race on DDL execution.
+- Every unapplied migration's `-- +ask Up` section runs atomically inside a transaction and is recorded in `ask_migrations`.
+
+### 5. Service Container Assembly and Boot-Time Validation
+
+With `Config`, `Logger`, and (when enabled) `DbHandle` ready, Ask creates the seed `Container` containing those handles and executes every registered `ServiceProvider`'s `register :: ContainerBuilder ()` block sequentially in the exact order they were declared in `configureApp`.
+
+Once all providers finish registering singletons, Ask executes `validateContainerIO app.requiredDeps container` against every `requireDependency @T` declaration. If one or more required services were forgotten, Ask throws `MissingDependency` or `MissingDependencies` immediately so broken deployments fail fast during startup rather than throwing 500s on live traffic.
+
+### 6. Route Factory Evaluation and Segment Trie Compilation
+
+Next, Ask evaluates every boot-time route factory registered with `useRoutesWith` against the finalized `Container`, merges those routes with all provider `routes` and `useRoutes` definitions, and compiles them into a single immutable Segment Trie `Router`. Route-group middlewares (`useMiddleware`, `withMiddlewares`) are wrapped around their target handlers once during compilation rather than recomputed on every request.
+
+### 7. Warp Server Boot and POSIX Signal Installation
+
+Finally, `runApp` logs a structured startup banner (showing `appName`, `port`, and compiled route count) and passes the booted application into `runServerWith`.
+
+`warpSettingsFromConfig` configures Warp's listening host, port, slowloris/request timeout, and graceful shutdown timeout. On Linux and macOS, it also installs POSIX `SIGTERM` and `SIGINT` handlers via `System.Posix.Signals` that trigger Warp's socket close callback cleanly when an orchestrator stops the container.
+
+```haskell
+-- Testing the exact same boot pipeline in memory without opening a TCP socket:
+withBootedAppWith testConfig testLogger testApp $ \booted -> do
+  -- booted.bootedConfig, booted.bootedLogger, booted.bootedContainer,
+  -- booted.bootedRouter, and booted.waiApp are all ready to inspect or test.
+  ...
+```
+
+<Callout variant="tip">
+  Because `withBootedAppWith` runs the exact same boot pipeline as `runApp` without starting Warp, your integration tests can validate migrations, container wiring, boot checks, middleware order, and HTTP routes in memory at full speed.
+</Callout>
+
+## HTTP Request Lifecycle
+
+Once Warp accepts a TCP connection and parses an HTTP/1.1 or HTTP/2 request, it invokes the `Wai.Application` created by `toWaiApplicationWith`. Every request passes through five clear stages.
+
+### Stage 1: Lazy Request Normalization (`fromWaiRequestLazyWith`)
+
+Ask translates the raw `Wai.Request` into Ask's normalized `Request` record:
+
+1. **Method parsing**: The HTTP verb is matched against `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, and `HEAD`. Unrecognized verbs immediately return a `405 METHOD_NOT_ALLOWED` JSON response without invoking middleware or routing.
+2. **Metadata extraction**: Path segments (`Wai.pathInfo`), decoded query parameters (`Map Text (Maybe Text)`), and case-insensitive HTTP headers are copied into `Request`.
+3. **Exception handler attachment**: Ask stores the configured `ExceptionHandler` inside `RequestAttributes` so error-aware middlewares like `corsMiddleware` can render errors consistently while still attaching response headers.
+4. **Zero-copy lazy body handle**: Ask intentionally does **not** buffer the request body upfront. For `GET` and `HEAD` requests with `KnownLength 0`, `bodySource` is `Nothing`. For requests carrying a payload, Ask attaches a lazy `BodyStream` referencing Warp's chunk reader, `maxBodyBytes`, and an `IORef` cache. If an authentication middleware rejects a 10 MB upload with `401 Unauthorized`, those 10 MB are never allocated in Haskell memory.
+
+### Stage 2: Global Middleware Pipeline
+
+Ask composes your global middleware list via `applyMiddlewares globalMiddlewares coreHandler` and runs it inside `runAskM container`. Middlewares follow an onion model: the first middleware in the list runs first on the incoming request and last on the outgoing response.
+
+With Ask's `defaultMiddlewares` (`[corsMiddleware defaultCorsConfig, requestLoggerMiddleware]`):
+
+1. `corsMiddleware` checks whether the request is a browser CORS preflight (`OPTIONS` carrying `Origin` and `Access-Control-Request-Method`). If so, it short-circuits immediately with `204 No Content` and the configured `Access-Control-*` headers. For non-preflight requests, it invokes the inner handler inside an exception boundary so even `4xx` and `5xx` error responses still receive valid `Access-Control-Allow-Origin` headers.
+2. `requestLoggerMiddleware` captures a monotonic start timestamp using `GHC.Clock.getMonotonicTimeNSec`, runs the inner pipeline, calculates elapsed milliseconds, and emits a structured log line containing `method`, `path`, `status`, and `duration_ms`.
+
+### Stage 3: Segment Trie Routing and Handler Dispatch
+
+When the request reaches the core dispatcher, `matchRoute router req.method req.pathSegments` traverses the immutable Segment Trie. At every path segment, Ask enforces strict deterministic precedence:
+
+1. **Static segments** (for example `/books/featured`) always match before dynamic parameters.
+2. **Parameter segments** (for example `/books/:id`) match any single non-empty segment and record the captured value in `routeParams`.
+3. **Wildcard segments** (for example `/files/*path`) match all remaining segments joined with `/`.
+
+If a static branch fails deeper down the path, the trie backtracks cleanly to test matching parameter or wildcard branches. Dispatch produces one of three results:
+
+- **`RouteFound params handler`**: Ask updates `req.routeParams = params` and invokes the matched route handler (which already includes any route-group `useMiddleware` / `withMiddlewares` stack).
+- **`MethodNotAllowed allowedMethods`**: When the URL path exists for other HTTP verbs, Ask returns HTTP `405` JSON and sets the `Allow` header listing every registered verb for that path.
+- **`RouteNotFound`**: Ask invokes `abortNotFound "Route not found"`, producing a structured `404 NOT_FOUND` JSON response.
+
+When an incoming `HEAD` request targets a path that defines a `GET` handler (and no explicit `head_` handler), the router executes the `GET` handler and strips both `body` and `streamBody` from the response so status codes and headers remain identical to `GET`.
+
+### Stage 4: Exception Boundary and Error Serialization
+
+Both `corsMiddleware` and the outer WAI adapter protect execution with `try @SomeException`. Ask draws a strict line between synchronous and asynchronous exceptions:
+
+- **Asynchronous exceptions** (`SomeAsyncException`, such as client disconnects, Warp timeouts, or thread cancellation) are **always rethrown immediately** so GHC's runtime and Warp stay responsive.
+- **Synchronous exceptions** are passed to the configured `ExceptionHandler`:
+  - Any `HttpError` (raised via `abortNotFound`, `abortConflict`, `orAbortNotFound`, `validatedJsonBody`, or `readBodyWithLimit`) is rendered into its matching HTTP status code and structured JSON envelope (`code`, `message`, optional `details`).
+  - Any unexpected `SomeException` (for example a database error or uncaught `IOException`) logs a server error and returns HTTP `500 INTERNAL_SERVER_ERROR`, hiding raw exception text unless `APP_DEBUG=true`.
+
+### Stage 5: Optimal WAI Response Emission (`toWaiResponse`)
+
+Finally, `toWaiResponse` maps Ask's `Response` directly to the fastest WAI response primitive for its payload type:
+
+- **`Just (StreamBuilder builder)`** (used by `ok`, `created`, `json`, and `text`): Dispatched via `Wai.responseBuilder`, streaming UTF-8 bytes directly from Aeson's `Encoding` or `Text` builder without building intermediate lazy `ByteString`s.
+- **`Just (StreamChunks writer)`** (used by `stream` and `sse`): Dispatched via `Wai.responseStream` with chunked transfer encoding and explicit flush callbacks.
+- **`Just (StreamFile path mPart)`** (used by `sendFile`, `fileResponse`, and `fileRangeResponse`): Dispatched via `Wai.responseFile`, allowing Warp to hand off file transfers directly to the OS kernel via `sendfile(2)`.
+- **`Nothing`** (used by `noContent`, `emptyResponse`, or gzip-compressed responses): Dispatched via `Wai.responseLBS`.
+
+## Shutdown Lifecycle
+
+When the server receives `SIGTERM` or `SIGINT`, shutdown executes in exact reverse order of startup:
+
+1. Warp closes the listening socket and waits up to `gracefulShutdownTimeoutSeconds` (default `15` seconds) for active handlers to finish.
+2. `withBootedAppWith` exits its `bracket` for `DbHandle`, invoking `closeDbHandle` to close pooled PostgreSQL connections or finalize SQLite statements and reader handles.
+3. `withFastLogger` calls `rmLoggerSet` to flush any remaining buffered log entries to `stdout`.
+4. `runApp` returns cleanly and the process exits with code `0`.
+
+## Summary
+
+Every phase of Ask's lifecycle is composed from standard, inspectable Haskell primitives (`bracket`, `ReaderT`, `Wai.Application`, `Warp.Settings`). For normal applications, `runApp` orchestrates the entire lifecycle automatically; when you need deep customization, every intermediate step (`withBootedAppWith`, `toWaiApplicationWith`, `warpSettingsFromConfig`, `runServerWith`) is publicly exported and ready to compose.

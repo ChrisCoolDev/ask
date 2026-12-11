@@ -1,0 +1,332 @@
+---
+title: Compression
+section: Digging Deeper
+description: Reduce API bandwidth and accelerate payload delivery over slow networks with Ask's built-in gzip compression middleware.
+---
+import Callout from '../../components/Callout.astro';
+import CodeTabs from '../../components/CodeTabs.astro';
+
+## Introduction
+
+JSON payloads compress extraordinarily well. A paginated REST response, search result list, or generated [OpenAPI 3.1.0 specification](/docs/openapi) contains repetitive field names and structural delimiters that regularly shrink by **65% to 85%** under `gzip`. Over mobile connections, international WAN links, and metered cloud egress paths, payload compression often cuts end-to-end response transfer latency more dramatically than micro-optimizing database queries.
+
+Ask includes a dedicated, zero-configuration gzip middleware in `Ask.Http.Security` (re-exported automatically by `Ask.Http` and `Ask`):
+
+```haskell
+data CompressionConfig = CompressionConfig
+  { minBytes :: !Int
+  }
+  deriving stock (Eq, Show)
+
+defaultCompressionConfig :: CompressionConfig
+defaultCompressionConfig = CompressionConfig { minBytes = 1024 }
+
+compressionMiddleware :: CompressionConfig -> Middleware env
+```
+
+Unlike naive wrappers that blindly buffer every response in memory, `compressionMiddleware` negotiates client capabilities cleanly, skips tiny payloads where compression headers would outweigh byte savings, attaches cache-safe `Vary` metadata, and passes chunked streams, Server-Sent Events, and zero-copy `sendfile(2)` downloads straight through untouched.
+
+## Configuring the Threshold
+
+### Why 1024 Bytes Is the Default
+
+`defaultCompressionConfig` sets `minBytes = 1024` (1 KiB). Compressing payloads smaller than ~1 KiB is counterproductive for two reasons:
+
+1. **Single TCP Packet Fit**: A standard Ethernet Maximum Transmission Unit (MTU) is 1,500 bytes. After subtracting IP, TCP, TLS record, and HTTP response headers, a 300-byte JSON response (`{"id":42,"status":"created"}`) already travels in a single TCP segment. Shrinking it to 190 bytes saves zero network round trips.
+2. **Framing & CPU Overhead**: Gzip adds an 18-byte header/CRC32 trailer plus deflate dictionary metadata, and consumes CPU cycles on both the server and client. On very small JSON objects, a compressed payload can actually be *larger* than the raw UTF-8 text.
+
+`compressionMiddleware` clamps negative `minBytes` values to `0` (`max 0 cfg.minBytes`). Setting `minBytes = 0` forces compression on every non-empty buffered response (except bodiless status codes), while raising `minBytes` to `4096` restricts CPU work strictly to multi-kilobyte lists and documents.
+
+### Tuning Compression via Environment Config
+
+If you want operations teams to tune the minimum compression threshold per environment without recompiling, read an optional integer from `Config` during application startup:
+
+```haskell
+loadCompressionConfig :: Config -> CompressionConfig
+loadCompressionConfig cfg =
+  case getIntOr "COMPRESSION_MIN_BYTES" 1024 cfg of
+    Right bytes -> CompressionConfig { minBytes = max 0 bytes }
+    Left _      -> defaultCompressionConfig
+```
+
+## Enabling Compression
+
+### Global Application Middleware
+
+To compress eligible responses across your entire API, append `compressionMiddleware` to Ask's global middleware stack with `addMiddleware`, or define the full pipeline explicitly with `useMiddlewares` inside `configureApp`:
+
+<CodeTabs tabs={['Using addMiddleware', 'Explicit useMiddlewares']}>
+  <div>
+```haskell
+module Main (main) where
+
+import Ask
+
+app :: AskApp
+app = configureApp $ do
+  useAppName "CatalogApi"
+  addMiddleware (compressionMiddleware defaultCompressionConfig)
+  useRoutes apiRoutes
+
+main :: IO ()
+main = runApp app
+```
+  </div>
+  <div>
+```haskell
+module Main (main) where
+
+import Ask
+
+app :: AskApp
+app = configureApp $ do
+  useAppName "CatalogApi"
+  useMiddlewares
+    [ corsMiddleware defaultCorsConfig
+    , securityHeadersMiddleware defaultSecurityHeadersConfig
+    , requestLoggerMiddleware
+    , compressionMiddleware (CompressionConfig { minBytes = 2048 })
+    ]
+  useRoutes apiRoutes
+
+main :: IO ()
+main = runApp app
+```
+  </div>
+</CodeTabs>
+
+### Route-Scoped Compression
+
+If most of your endpoints return tiny status envelopes and only specific route groups serve large catalogs, analytics reports, or OpenAPI schemas, attach `compressionMiddleware` directly to those groups inside `RouteBuilder`:
+
+```haskell
+apiRoutes :: AppRoutes
+apiRoutes = group "/api/v1" $ do
+  get "/health" (\_ -> ok ("healthy" :: Text))
+
+  -- Compress only large catalog and reporting routes
+  group "/reports" $ do
+    useMiddleware (compressionMiddleware (CompressionConfig { minBytes = 512 }))
+    get "/inventory" inventoryReportHandler
+    get "/audit-log" auditLogHandler
+```
+
+## The Compression Decision Pipeline
+
+Understanding the exact guard sequence inside `compressionMiddleware` helps you reason about performance, streaming, and caching with total confidence. When a request flows through `compressionMiddleware cfg next req`, Ask first executes `res <- next req` and then evaluates five checks in order:
+
+### 1. Client Accept-Encoding Negotiation
+
+Ask inspects the incoming `Accept-Encoding` request header case-insensitively (``"gzip" `T.isInfixOf` T.toLower enc``). Clients such as modern browsers (`Accept-Encoding: gzip, deflate, br, zstd`), `curl --compressed`, mobile SDKs, and `http-client` automatically advertise `gzip`.
+
+If the client omits `Accept-Encoding` or requests only unsupported algorithms (for example, `Accept-Encoding: br`), `compressionMiddleware` returns the original response untouched.
+
+### 2. Bodiless HTTP Status Codes (204 & 304)
+
+Per RFC 9110, `204 No Content` and `304 Not Modified` responses are strictly forbidden from carrying a message body. Even if `minBytes` is configured to `0`, `compressionMiddleware` checks `res.status == 204 || res.status == 304` and exits immediately so it never emits an empty 20-byte gzip header frame or spurious `Content-Encoding` header on bodiless responses.
+
+### 3. Existing Content-Encoding Guard
+
+Next, Ask checks `isJust (lookup "Content-Encoding" res.headers)` (using `Data.CaseInsensitive` header matching). If a downstream handler or inner middleware has already compressed the payload (for instance, serving pre-compressed `.json.gz` or Brotli blobs from an object store with `Content-Encoding: br`), `compressionMiddleware` skips the response to prevent corrupting or double-compressing the payload.
+
+### 4. Streaming & Zero-Copy File Preservation
+
+Ask's `Response` type carries an optional `streamBody :: Maybe ResponseStreamBody`:
+
+```haskell
+data ResponseStreamBody
+  = StreamChunks !((BS.ByteString -> IO ()) -> IO () -> IO ())
+  | StreamFile !FilePath !(Maybe Wai.FilePart)
+  | StreamBuilder !BSB.Builder
+```
+
+`compressionMiddleware` pattern-matches on `res.streamBody` and deliberately leaves two variants completely untouched:
+
+- **`Just (StreamChunks _)`**: Produced by `stream`, `streamResponse`, `sse`, and `sseResponse`. Buffering an unbounded CSV export or a long-lived Server-Sent Events stream in RAM to run batch `GZip.compress` would break real-time flushing and risk exhausting server memory.
+- **`Just (StreamFile _ _)`**: Produced by `sendFile`, `fileResponse`, and `fileRangeResponse`. Passing `StreamFile` straight through preserves Warp's zero-copy kernel `sendfile(2)` fast path as well as exact byte offsets on `206 Partial Content` responses.
+
+By contrast, buffered responses built with `json`, `ok`, `created`, `jsonResponse`, `text`, and `textResponse` populate `res.body` alongside `Just (StreamBuilder _)`, and raw responses populate `res.body` with `streamBody = Nothing`. Both proceed to the threshold check.
+
+### 5. Byte Threshold & Payload Materialization
+
+Finally, Ask compares `BSL.length res.body` against `cfg.minBytes`:
+
+- If `BSL.length res.body < fromIntegral (max 0 cfg.minBytes)`, the uncompressed response (including its zero-copy `StreamBuilder`) passes straight to Warp.
+- If the body meets or exceeds `minBytes`, Ask compresses `res.body` using `Codec.Compression.GZip.compress` (from the `zlib` C binding), clears `streamBody = Nothing` so `toWaiResponse` transmits the compressed `BSL.ByteString` via `Wai.responseLBS` rather than the uncompressed `StreamBuilder`, and attaches two response headers:
+
+```http
+Content-Encoding: gzip
+Vary: Accept-Encoding
+```
+
+<Callout variant="tip">
+  Pre-compressed binary media formats such as `.png`, `.jpg`, `.webp`, `.mp4`, `.zip`, and `.pdf` are normally served via `sendFile` or `fileResponse` (`StreamFile`), so `compressionMiddleware` automatically avoids wasting CPU cycles attempting to gzip already-compressed files! If you ever serve binary bytes from memory (`Response { body = pdfBytes, streamBody = Nothing }`), serve them from routes outside `compressionMiddleware` or attach `Content-Encoding: identity` if you want them skipped.
+</Callout>
+
+## Cache Negotiation & The Vary Header
+
+Whenever an origin server alters a response representation based on request headers, intermediate HTTP caches (CloudFront, Fastly, Varnish, corporate Squid proxies, and browser disk caches) must know not to serve the gzipped bytes to a legacy client that did not send `Accept-Encoding: gzip`.
+
+`compressionMiddleware` automatically sets `Vary: Accept-Encoding` on every compressed response. Shared caches use the `Vary` header as part of their composite cache key, storing separate cache entries for `gzip` and uncompressed clients.
+
+### Interaction Between Vary: Origin and Vary: Accept-Encoding
+
+In `Ask.Http.Response`, `withHeader` sets or **replaces** any existing header with the same case-insensitive name:
+
+```haskell
+withHeader :: CI BS.ByteString -> BS.ByteString -> Response -> Response
+withHeader name val res =
+  let filtered = filter (\(k, _) -> k /= name) res.headers
+   in res { headers = (name, val) : filtered }
+```
+
+Keep this detail in mind when combining `compressionMiddleware` with `corsMiddleware`:
+
+- When `CorsConfig.allowedOrigins` contains `"*"` (as in `defaultCorsConfig`), `corsMiddleware` sets `Access-Control-Allow-Origin: *` and does **not** touch `Vary`, so `Vary: Accept-Encoding` from `compressionMiddleware` remains intact.
+- When `CorsConfig.allowedOrigins` lists explicit origins (such as `["https://app.example.com"]`), `corsMiddleware` attaches `Vary: Origin` on the way out. Because `corsMiddleware` sits *outside* `compressionMiddleware`, an outer `withHeader "Vary" "Origin"` call would overwrite the inner `Vary: Accept-Encoding` header if left unmodified.
+
+If you run both explicit-origin CORS and in-app gzip behind a shared CDN cache, add a tiny three-line normalizer middleware between them (or outermost) that merges both tokens into `Vary: Origin, Accept-Encoding` whenever `Content-Encoding: gzip` is present:
+
+```haskell
+mergeVaryOriginMiddleware :: Middleware env
+mergeVaryOriginMiddleware next req = do
+  res <- next req
+  case (lookup "Content-Encoding" res.headers, lookup "Vary" res.headers) of
+    (Just "gzip", Just "Origin") ->
+      pure (withHeader "Vary" "Origin, Accept-Encoding" res)
+    _ -> pure res
+```
+
+## Middleware Ordering
+
+Because Ask middlewares compose like concentric onion layers (the first item in `useMiddlewares` runs outermost), where you place `compressionMiddleware` controls both observability and error handling:
+
+```haskell
+useMiddlewares
+  [ mergeVaryOriginMiddleware
+  , corsMiddleware prodCorsConfig
+  , securityHeadersMiddleware prodSecurityConfig
+  , requestLoggerMiddleware
+  , compressionMiddleware defaultCompressionConfig
+  ]
+```
+
+Let's trace why this order works best:
+
+1. **`corsMiddleware` Outermost**: Preflight `OPTIONS` requests short-circuit immediately with `204 No Content` before touching rate limiters, loggers, or compression.
+2. **`securityHeadersMiddleware` Outside**: Attaches `X-Content-Type-Options: nosniff` and `Strict-Transport-Security` to every outgoing response regardless of whether it was compressed.
+3. **`requestLoggerMiddleware` Outside `compressionMiddleware`**: Measuring time *outside* `compressionMiddleware` means the logged `duration_ms` field accurately reflects the real server CPU time spent serializing and compressing large payloads.
+4. **Aborted `HttpError` Payloads**: When a handler aborts with `abortNotFound` (`404`) or `validatedJsonBody` (`422`), `HttpError` propagates as an exception caught by `corsMiddleware` / `toWaiApplicationWith` and is well under `1024` bytes anyway. If you ever return massive `422` validation details (> 1 KiB) and want error payloads compressed too, wrap `exceptionHandlerMiddleware` inside `compressionMiddleware`.
+
+## Reverse Proxies, CDNs & Security Considerations
+
+### In-App Compression vs Edge Offloading
+
+Whether you should enable `compressionMiddleware` inside Ask or delegate compression to an upstream proxy depends on your deployment topology:
+
+- **Enable `compressionMiddleware` in Ask** when clients connect directly to Warp, when traffic flows through a Layer-4 load balancer (AWS NLB, HAProxy TCP mode, Fly.io proxy), or when internal microservices exchange multi-megabyte JSON payloads across availability zones where cross-AZ bandwidth is billed per gigabyte.
+- **Offload to Nginx, Caddy, or Cloudflare** when an HTTP reverse proxy runs on the same host (or localhost Pod sidecar) and already applies Brotli (`br`), Zstandard (`zstd`), and `gzip` in C. Because `compressionMiddleware` checks `Accept-Encoding` and sets `Content-Encoding: gzip`, even if both are accidentally active, well-behaved proxies like Nginx (`gzip_proxied`) see `Content-Encoding: gzip` from Ask and will not double-compress, though offloading to one layer avoids redundant configuration.
+
+For Nginx reverse proxy setups, see the [Deployment](/docs/deployment) guide.
+
+### Compression Side-Channels (BREACH)
+
+In browser-rendered HTML applications that use cookie sessions, compressing responses that contain *both* a secret token (such as an inline CSRF token) *and* attacker-controlled query/body text reflected in the same response can leak secret bytes through ciphertext length side-channels (known as the **BREACH** attack).
+
+Stateless Ask JSON APIs authenticated via `Authorization: Bearer` headers (rather than cookies) and returning structured database entities are naturally immune to BREACH. However, if you build an endpoint that mixes sensitive secret tokens and reflected user-controlled input inside the same >1 KiB response body and authenticates via ambient cookies, keep `compressionMiddleware` off that specific route.
+
+## Testing Compressed Responses in Hspec
+
+Because `compressionMiddleware` is a pure `Middleware env`, you can test it directly in memory with `runAskM` or end-to-end through `withBootedAppWith` and `Network.Wai.Test`. Add `zlib` to your `test-suite` dependencies in `.cabal` so your assertions can decompress payloads with `Codec.Compression.GZip.decompress`:
+
+<CodeTabs tabs={['Direct Middleware Unit Test', 'Full WAI Session Test']}>
+  <div>
+```haskell
+module MyApi.CompressionSpec (spec) where
+
+import Ask
+import Codec.Compression.GZip qualified as GZip
+import Data.ByteString.Lazy qualified as BSL
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Test.Hspec (Spec, describe, it, shouldBe)
+
+spec :: Spec
+spec = describe "compressionMiddleware" $ do
+  let mw = compressionMiddleware (CompressionConfig { minBytes = 128 })
+      largePayload = T.replicate 100 "ask-framework-gzip-"
+      gzipReq =
+        (emptyRequest GET "/api/v1/items")
+          { headers = [("Accept-Encoding", "br, gzip, deflate")]
+          }
+
+  it "compresses responses >= minBytes and sets Content-Encoding and Vary" $ do
+    res <- runAskM () (mw (\_ -> text 200 largePayload) gzipReq)
+    res.status `shouldBe` 200
+    lookup "Content-Encoding" res.headers `shouldBe` Just "gzip"
+    lookup "Vary" res.headers `shouldBe` Just "Accept-Encoding"
+    res.streamBody `shouldBe` Nothing
+    GZip.decompress res.body `shouldBe` BSL.fromStrict (TE.encodeUtf8 largePayload)
+
+  it "skips responses smaller than minBytes" $ do
+    res <- runAskM () (mw (\_ -> ok ("tiny" :: T.Text)) gzipReq)
+    lookup "Content-Encoding" res.headers `shouldBe` Nothing
+
+  it "skips requests without Accept-Encoding: gzip" $ do
+    let plainReq = emptyRequest GET "/api/v1/items"
+    res <- runAskM () (mw (\_ -> text 200 largePayload) plainReq)
+    lookup "Content-Encoding" res.headers `shouldBe` Nothing
+
+  it "never buffers or compresses chunked streaming responses" $ do
+    let streamHandler _ =
+          stream 200 "text/plain" $ \writeChunk flush -> do
+            writeChunk "chunk-1"
+            flush
+    res <- runAskM () (mw streamHandler gzipReq)
+    lookup "Content-Encoding" res.headers `shouldBe` Nothing
+```
+  </div>
+  <div>
+```haskell
+module MyApi.CompressionIntegrationSpec (spec) where
+
+import Ask
+import Codec.Compression.GZip qualified as GZip
+import Data.Aeson (decode)
+import Data.Text (Text)
+import Data.Text qualified as T
+import Network.HTTP.Types qualified as HT
+import Network.Wai qualified as Wai
+import Network.Wai.Test (SRequest (..), SResponse (..), defaultRequest, runSession, setPath, srequest)
+import Test.Hspec (Spec, describe, it, shouldBe)
+
+spec :: Spec
+spec = describe "End-to-end WAI gzip compression" $ do
+  it "serves gzipped JSON lists over WAI when client advertises gzip" $ do
+    let items = [ "item-" <> T.pack (show n) | n <- [1 .. 250 :: Int] ]
+        app = configureApp $ do
+          disableAutoMigrations
+          addMiddleware (compressionMiddleware defaultCompressionConfig)
+          useRoutes $ get "/api/v1/catalog" (\_ -> ok items)
+
+    (logger, _) <- mkMemoryLogger Error
+    withBootedAppWith app emptyConfig logger $ \booted ->
+      runSession
+        ( do
+            let req =
+                  (setPath defaultRequest "/api/v1/catalog")
+                    { Wai.requestHeaders = [("Accept-Encoding", "gzip")]
+                    }
+            res <- srequest (SRequest req "")
+            liftIO $ HT.statusCode (simpleStatus res) `shouldBe` 200
+            liftIO $ lookup "Content-Encoding" (simpleHeaders res) `shouldBe` Just "gzip"
+            liftIO $ lookup "Vary" (simpleHeaders res) `shouldBe` Just "Accept-Encoding"
+            let decompressed = GZip.decompress (simpleBody res)
+            liftIO $ decode @[Text] decompressed `shouldBe` Just items
+        )
+        booted.waiApp
+```
+  </div>
+</CodeTabs>
+
+To see how zero-copy file serving and Server-Sent Events pair with `compressionMiddleware`, read [Streaming & Files](/docs/streaming).

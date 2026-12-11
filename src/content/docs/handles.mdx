@@ -1,0 +1,330 @@
+---
+title: Handles & Domain Layer
+section: Architecture Concepts
+description: Master Haskell's Handle pattern and learn how Domain, Repository, Service, and Controller layers collaborate cleanly in Ask applications.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+One of the defining architectural choices in Ask is building application components around Haskell's **Handle pattern** rather than complex monad transformer stacks, free monads, or heavy effect systems. A Handle is simply an ordinary, immutable Haskell record whose fields are functions representing the operations a component exposes.
+
+This pattern delivers four practical wins on real-world teams:
+
+1. **Simple, legible types**: Every operation has a straightforward `IO` signature with zero nested transformer stacks or unreadable type-level lists.
+2. **Zero mocking frameworks**: An in-memory fake or stub is just another value of the same record type constructed with a pure function.
+3. **Composable decorators**: Adding caching, retries, metrics, or audit logging around a repository or external client is just a function `Handle -> Handle`.
+4. **Fast GHC compile times**: Plain records compile quickly and avoid overlapping typeclass instances or orphan instance headaches.
+
+## One-Way Layer Architecture
+
+Every vertical feature in an Ask application is divided into four crisp layers with a strict one-way dependency rule:
+
+- **Controllers** depend on **Services** and **Domain**. They translate HTTP requests into service calls and domain results into HTTP responses.
+- **Services** depend on **Repositories**, **Logger** (and optionally **DbHandle** or collaborator Services), and **Domain**. They enforce business rules and transactional invariants.
+- **Repositories** depend on **DbHandle** and **Domain**. They translate domain operations into SQL queries and row decoders.
+- **Domain** depends on **no other application layer**. It holds pure immutable records, DTOs, JSON codecs, SQL row decoders, and applicative validators.
+
+Inner layers never import outer layers: Repositories know nothing about HTTP status codes or `Request`, and Domain types know nothing about SQLite, PostgreSQL, or Warp.
+
+## The Domain Layer
+
+A Domain module defines your immutable business entities (`Todo`, `Book`, `Order`), your input DTOs (`CreateTodoInput`, `UpdateTodoInput`), JSON serialization instances (`FromJSON`, `ToJSON`), database row decoders (`FromSqlRow`), and applicative validators (`Validation ValidationErrors a`).
+
+```haskell
+module TodoApi.Domain.Todo
+  ( Todo (..)
+  , CreateTodoInput (..)
+  , UpdateTodoInput (..)
+  , validateCreateTodo
+  , validateUpdateTodo
+  ) where
+
+import Ask
+import Data.Aeson (FromJSON, ToJSON (..), defaultOptions, genericToEncoding)
+import Data.Int (Int64)
+import Data.Text (Text)
+import GHC.Generics (Generic)
+
+data Todo = Todo
+  { id          :: !Int64
+  , title       :: !Text
+  , description :: !(Maybe Text)
+  , completed   :: !Bool
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+instance ToJSON Todo where
+  toEncoding = genericToEncoding defaultOptions
+
+instance FromSqlRow Todo where
+  fromSqlRow row =
+    Todo
+      <$> col 0 row
+      <*> col 1 row
+      <*> col 2 row
+      <*> col 3 row
+
+data CreateTodoInput = CreateTodoInput
+  { title       :: !Text
+  , description :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+data UpdateTodoInput = UpdateTodoInput
+  { title       :: !(Maybe Text)
+  , description :: !(Maybe Text)
+  , completed   :: !(Maybe Bool)
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+validateCreateTodo :: CreateTodoInput -> Validation ValidationErrors CreateTodoInput
+validateCreateTodo raw =
+  CreateTodoInput
+    <$> field "title" [notBlank, lengthBetween 2 140] raw.title
+    <*> optionalField "description" [maxLength 500] raw.description
+
+validateUpdateTodo :: UpdateTodoInput -> Validation ValidationErrors UpdateTodoInput
+validateUpdateTodo raw =
+  UpdateTodoInput
+    <$> optionalField "title" [notBlank, lengthBetween 2 140] raw.title
+    <*> optionalField "description" [maxLength 500] raw.description
+    <*> pure raw.completed
+```
+
+### Best Practices for Domain Modules
+
+- **Use strict fields (`!Int64`, `!Text`, `!Bool`)**: Bang patterns prevent lazy thunk accumulation when decoding thousands of database rows or paginating collections.
+- **Implement `toEncoding = genericToEncoding defaultOptions`**: Allows Aeson and Ask's `StreamBuilder` responses to serialize records directly into UTF-8 byte builders without allocating an intermediate `Aeson.Value` tree.
+- **Keep input DTOs separate from database entities**: Never reuse `Todo` as the `POST /todos` request body type. Separate `CreateTodoInput` and `UpdateTodoInput` records prevent clients from mass-assigning server-owned fields like `id`, `role`, or `createdAt`.
+- **Keep Domain modules 100% pure**: Never import `DbHandle`, `Logger`, or `Request` in `Domain/`.
+
+## The Repository Layer
+
+Scaffold a repository module at any time with `ask make:repository <Name>` (or generate all five layers together with `ask make:resource <Name>`). A Repository Handle defines the persistence contract for an entity as a record of `IO` functions speaking purely in domain types:
+
+```haskell
+module TodoApi.Repositories.TodoRepository
+  ( TodoRepository (..)
+  , mkSqlTodoRepository
+  , mkInMemoryTodoRepository
+  ) where
+
+import Ask
+import Data.Function ((&))
+import Data.Int (Int64)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+import TodoApi.Domain.Todo (Todo (..))
+
+data TodoRepository = TodoRepository
+  { listAll    :: Maybe Bool -> IO [Todo]
+  , findById   :: Int64 -> IO (Maybe Todo)
+  , create     :: Text -> Maybe Text -> IO Todo
+  , update     :: Int64 -> Maybe Text -> Maybe Text -> Maybe Bool -> IO (Maybe Todo)
+  , deleteById :: Int64 -> IO Bool
+  }
+```
+
+### SQL Constructor (`mkSqlTodoRepository`)
+
+The production constructor closes over a `DbHandle` and uses `withDbConnection` and `Ask.Db.QueryBuilder`:
+
+```haskell
+mkSqlTodoRepository :: DbHandle -> TodoRepository
+mkSqlTodoRepository db =
+  TodoRepository
+    { listAll = \mCompleted ->
+        withDbConnection db $ \conn -> do
+          let baseQuery =
+                fromTable "todos"
+                  & selectCols ["id", "title", "description", "completed"]
+                  & orderByCol "id" Desc
+              filtered = maybe baseQuery (\c -> baseQuery & whereEq "completed" c) mCompleted
+          runSelect conn filtered
+
+    , findById = \tid ->
+        withDbConnection db $ \conn -> do
+          rows <-
+            fromTable "todos"
+              & selectCols ["id", "title", "description", "completed"]
+              & whereEq "id" tid
+              & limitRows 1
+              & runSelect conn
+          pure (case rows of (t : _) -> Just t; [] -> Nothing)
+
+    , create = \title desc ->
+        withDbConnection db $ \conn -> do
+          newId <-
+            runInsertReturningId conn "todos"
+              [ ("title", toSqlValue title)
+              , ("description", toSqlValue desc)
+              , ("completed", toSqlValue False)
+              ]
+          pure Todo {id = newId, title = title, description = desc, completed = False}
+
+    , update = \tid mTitle mDesc mCompleted ->
+        withDbTransaction db $ \conn -> do
+          let patches =
+                concat
+                  [ maybe [] (\t -> [("title", toSqlValue t)]) mTitle
+                  , maybe [] (\d -> [("description", toSqlValue d)]) mDesc
+                  , maybe [] (\c -> [("completed", toSqlValue c)]) mCompleted
+                  ]
+          if null patches
+            then pure ()
+            else do
+              _ <-
+                fromTable "todos"
+                  & whereEq "id" tid
+                  & runUpdate conn patches
+              pure ()
+          rows <-
+            fromTable "todos"
+              & selectCols ["id", "title", "description", "completed"]
+              & whereEq "id" tid
+              & limitRows 1
+              & runSelect conn
+          pure (case rows of (t : _) -> Just t; [] -> Nothing)
+
+    , deleteById = \tid ->
+        withDbConnection db $ \conn -> do
+          affected <-
+            fromTable "todos"
+              & whereEq "id" tid
+              & runDelete conn
+          pure (affected > 0)
+    }
+```
+
+### In-Memory Constructor (`mkInMemoryTodoRepository`)
+
+Every generated repository also exports an in-memory implementation backed by `IORef (Int64, Map Int64 Todo)` using `atomicModifyIORef'` for lock-free thread safety. Because both constructors return the exact same `TodoRepository` type, unit tests exercise your real `TodoService` logic with zero SQLite or PostgreSQL overhead.
+
+## The Service Layer
+
+Generate a new service module with `ask make:service <Name>` (or `ask make:resource <Name>`). A Service Handle encapsulates business rules, string normalization, cross-entity invariants, transaction boundaries, and structured domain logging:
+
+```haskell
+data TodoService = TodoService
+  { listTodos  :: Maybe Bool -> IO [Todo]
+  , getTodo    :: Int64 -> IO (Maybe Todo)
+  , createTodo :: CreateTodoInput -> IO Todo
+  , updateTodo :: Int64 -> UpdateTodoInput -> IO (Maybe Todo)
+  , deleteTodo :: Int64 -> IO Bool
+  }
+
+normalizeOptionalText :: Maybe Text -> Maybe Text
+normalizeOptionalText Nothing = Nothing
+normalizeOptionalText (Just raw) =
+  let stripped = T.strip raw
+   in if T.null stripped then Nothing else Just stripped
+
+mkTodoService :: Logger -> TodoRepository -> TodoService
+mkTodoService logger repo =
+  TodoService
+    { listTodos = repo.listAll
+    , getTodo   = repo.findById
+    , createTodo = \input -> do
+        let cleanTitle = T.strip input.title
+            cleanDesc  = normalizeOptionalText input.description
+        todo <- repo.create cleanTitle cleanDesc
+        writeLog logger Info "Todo created"
+          [ ("id", toJSON todo.id)
+          , ("title", toJSON todo.title)
+          ]
+        pure todo
+    , updateTodo = \tid input -> do
+        mTodo <-
+          repo.update
+            tid
+            (T.strip <$> input.title)
+            (normalizeOptionalText input.description)
+            input.completed
+        case mTodo of
+          Nothing   -> pure ()
+          Just todo -> writeLog logger Info "Todo updated" [("id", toJSON todo.id)]
+        pure mTodo
+    , deleteTodo = \tid -> do
+        deleted <- repo.deleteById tid
+        if deleted
+          then writeLog logger Info "Todo deleted" [("id", toJSON tid)]
+          else pure ()
+        pure deleted
+    }
+```
+
+### Cross-Service Composition and Multi-Repository Transactions
+
+When a business use case coordinates multiple domains (for example `OrderService` decrementing `InventoryRepository` and inserting into `OrderRepository`), pass `DbHandle` alongside the collaborator repositories into `mkOrderService` and wrap the workflow in `withDbTransaction db`:
+
+```haskell
+placeOrder :: DbHandle -> InventoryRepository -> OrderRepository -> CreateOrderInput -> IO Order
+placeOrder db inventoryRepo orderRepo input =
+  withDbTransaction db $ \_conn -> do
+    decremented <- inventoryRepo.reserveStock input.sku input.quantity
+    if not decremented
+      then throwIO (mkHttpError 409 "OUT_OF_STOCK" "Insufficient inventory for requested SKU")
+      else orderRepo.createOrder input
+```
+
+Because `DbHandle` tracks active transactions per thread inside `TxRegistry`, both `inventoryRepo.reserveStock` and `orderRepo.createOrder` automatically reuse the outer transaction connection. If `orderRepo.createOrder` fails (or `throwIO` aborts), the stock reservation rolls back atomically.
+
+### Modeling Domain Errors Explicitly
+
+While throwing `HttpError` directly from a service is convenient for straightforward CRUD APIs, complex business domains benefit from returning an explicit algebraic sum type (`Either OrderError Order`) from the Service Handle:
+
+```haskell
+data OrderError
+  = OutOfStock !Text
+  | CouponExpired !Text
+  | PaymentDeclined !Text
+  deriving stock (Eq, Show)
+```
+
+Returning `Either OrderError Order` forces every caller (HTTP controllers, CLI scripts, background workers) to handle every failure case exhaustively at compile time, while controllers map each `OrderError` constructor to the exact HTTP status code and JSON error code they want to expose.
+
+## Composing Handles with Decorators
+
+Because a Handle is a plain record, you can wrap any Repository or Service Handle in cross-cutting behavior without touching its SQL queries or business logic. Common decorators include:
+
+- **Caching decorator**: `withTodoCache :: CacheHandle -> TodoRepository -> TodoRepository` intercepts `findById` with cache-aside lookups and invalidates keys on `update` and `deleteById`.
+- **Timing / metrics decorator**: `withTimedTodoRepo :: Logger -> TodoRepository -> TodoRepository` measures execution duration around slow queries using `getMonotonicTimeNSec`.
+- **Read-only guard decorator**: Wraps mutation fields (`create`, `update`, `deleteById`) to reject writes during maintenance windows.
+
+```haskell
+withTodoTiming :: Logger -> TodoRepository -> TodoRepository
+withTodoTiming logger inner =
+  inner
+    { listAll = \mCompleted -> do
+        t0 <- getMonotonicTimeNSec
+        res <- inner.listAll mCompleted
+        t1 <- getMonotonicTimeNSec
+        let ms = fromIntegral (t1 - t0) / (1_000_000 :: Double)
+        writeLog logger Debug "TodoRepository.listAll" [("duration_ms", toJSON ms)]
+        pure res
+    }
+```
+
+## The Controller Layer
+
+Generate a new controller module with `ask make:controller <Name>` (or `ask make:resource <Name>`). Controllers sit strictly at the HTTP boundary and remain concise. They extract parameters (`requireParam`, `queryParamAs`, `pageRequest`), decode and validate JSON inputs (`validatedJsonBody`), resolve Service Handles (`resolve @TodoService`), map missing values or `Either DomainError a` outcomes to HTTP status codes, and return JSON responses (`ok`, `created`, `noContent`).
+
+```haskell
+store :: AppHandler
+store req = do
+  input <- validatedJsonBody validateCreateTodo req
+  svc   <- resolve @TodoService
+  todo  <- liftIO (svc.createTodo input)
+  created todo
+```
+
+Keeping Controllers thin, Services free of HTTP types, Repositories free of business rules, and Domain modules free of `IO` keeps even large Ask codebases effortless to navigate, refactor, and test.
+
+<Callout variant="tip">
+  Now that you understand Ask's core architecture, move on to [The Basics: Routing](/docs/routing) to explore the Segment Trie router, route groups, and RESTful resource controllers.
+</Callout>

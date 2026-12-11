@@ -1,0 +1,225 @@
+---
+title: Error Handling
+section: The Basics
+description: Master Ask's structured HttpError JSON envelopes, abort helpers, domain error mapping, local exception recovery, APP_DEBUG safety, and custom ExceptionHandlers.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Consistent, machine-readable error responses are essential for every HTTP API. When you create a new Ask application, structured error handling is wired automatically from the very first request. Whether a controller aborts with `404`, applicative validation rejects five invalid JSON fields with `422`, a rate limiter triggers `429`, or an unexpected database exception escapes deep inside a repository, Ask guarantees a uniform JSON error envelope:
+
+```json
+{
+  "status": 404,
+  "code": "NOT_FOUND",
+  "message": "Book not found"
+}
+```
+
+When additional structured diagnostics are attached (such as per-field validation messages on HTTP `422` or structured domain metadata), Ask includes them under `"details"`:
+
+```json
+{
+  "status": 422,
+  "code": "UNPROCESSABLE_ENTITY",
+  "message": "Validation failed",
+  "details": {
+    "title": ["must not be blank", "must be between 2 and 140 characters"],
+    "isbn": ["must be at least 10 characters"]
+  }
+}
+```
+
+## The `HttpError` Type
+
+`Ask.Core.Error` defines `HttpError` as both an `Exception` and a `ToJSON` type:
+
+```haskell
+data HttpError = HttpError
+  { status  :: Int
+  , code    :: Text
+  , message :: Text
+  , details :: Maybe Value
+  }
+  deriving stock (Eq, Show)
+```
+
+When serialized to JSON, Ask omits the `"details"` key whenever `details` is `Nothing`, keeping simple error payloads concise and predictable.
+
+Because `HttpError` is thrown via `liftIO . throwIO` inside `AskM`, aborting an invalid request unwinds immediately through `inTransaction` and `bracket` scopes, automatically rolling back uncommitted database transactions and closing acquired handles before rendering the HTTP error response.
+
+## Aborting Requests
+
+### Built-In `abort*` Helpers
+
+Ask provides named helpers for every standard HTTP error status, automatically populating the standard machine-readable `code` from `defaultErrorCode`:
+
+| Helper | HTTP Status | Default `"code"` | Accepts `details`? |
+| --- | --- | --- | --- |
+| `abortBadRequest msg` | `400` | `"BAD_REQUEST"` | No |
+| `abortUnauthorized msg` | `401` | `"UNAUTHORIZED"` | No |
+| `abortForbidden msg` | `403` | `"FORBIDDEN"` | No |
+| `abortNotFound msg` | `404` | `"NOT_FOUND"` | No |
+| `abortConflict msg` | `409` | `"CONFLICT"` | No |
+| `abortUnprocessable msg detailsVal` | `422` | `"UNPROCESSABLE_ENTITY"` | Yes (`Value`) |
+| `abortTooManyRequests msg` | `429` | `"TOO_MANY_REQUESTS"` | No |
+| `abortInternal msg` | `500` | `"INTERNAL_SERVER_ERROR"` | No |
+
+For any other HTTP status code (such as `402 Payment Required`, `406 Not Acceptable`, `410 Gone`, or `503 Service Unavailable`), call `abort :: Int -> Text -> AskM env a` or `abortWithDetails :: Int -> Text -> Value -> AskM env a`.
+
+### Custom Machine-Readable Error Codes (`mkHttpError` and `abortWith`)
+
+Many frontend and mobile clients branch on stable domain error codes (such as `"DUPLICATE_ISBN"`, `"INSUFFICIENT_BALANCE"`, or `"ACCOUNT_LOCKED"`) rather than fragile human-readable message strings. Construct a custom `HttpError` with `mkHttpError` and raise it with `abortWith`:
+
+```haskell
+abortWith
+  ( mkHttpError
+      409
+      "DUPLICATE_ISBN"
+      "A book with this ISBN already exists in the catalog"
+      (Just (object ["isbn" .= input.isbn]))
+  )
+```
+
+This produces:
+
+```json
+{
+  "status": 409,
+  "code": "DUPLICATE_ISBN",
+  "message": "A book with this ISBN already exists in the catalog",
+  "details": {
+    "isbn": "978-0131103627"
+  }
+}
+```
+
+## Translating `Maybe` and Domain `Either` Results
+
+Controllers frequently look up optional rows or invoke service operations returning `Either DomainError Result`. Ask provides three concise combinators that eliminate repetitive `case` nesting:
+
+```haskell
+-- 1. Unwrap Maybe a or abort with 404 NOT_FOUND
+showBook :: AppHandler
+showBook req = do
+  bookId <- requireParam @Int64 "id" req
+  svc    <- resolve @BookService
+  mBook  <- liftIO (svc.getBook bookId)
+  book   <- orAbortNotFound "Book not found" mBook
+  ok book
+```
+
+- `orAbort :: Int -> Text -> Maybe a -> AskM env a`: Returns the `Just` value or aborts with the specified status and message.
+- `orAbortNotFound :: Text -> Maybe a -> AskM env a`: Shorthand for `orAbort 404`.
+- `eitherAbort :: (e -> HttpError) -> Either e a -> AskM env a`: Converts a pure domain error `Left e` into a structured `HttpError` cleanly:
+
+```haskell
+data CheckoutError
+  = CartEmpty
+  | OutOfStock !Text !Int
+  | CouponExpired !Text
+
+mapCheckoutError :: CheckoutError -> HttpError
+mapCheckoutError CartEmpty =
+  mkHttpError 400 "CART_EMPTY" "Cannot check out an empty cart" Nothing
+mapCheckoutError (OutOfStock sku available) =
+  mkHttpError 409 "OUT_OF_STOCK" "Insufficient stock for item"
+    (Just (object ["sku" .= sku, "available" .= available]))
+mapCheckoutError (CouponExpired code) =
+  mkHttpError 422 "COUPON_EXPIRED" "The supplied coupon code has expired"
+    (Just (object ["coupon" .= code]))
+
+checkout :: AppHandler
+checkout req = do
+  input  <- validatedJsonBody validateCheckout req
+  svc    <- resolve @CheckoutService
+  order  <- liftIO (svc.checkout input) >>= eitherAbort mapCheckoutError
+  created order
+```
+
+This pattern keeps your `CheckoutService` 100% pure of HTTP status codes while guaranteeing exhaustive compile-time coverage of every domain failure inside your controller.
+
+## Recovering from `HttpError` Locally
+
+Occasionally a handler or middleware calls a helper that aborts on failure (such as optional JWT parsing or attempting a primary cache lookup) and wants to handle the `HttpError` locally instead of failing the request. Use `tryHttpError` or `catchHttpError` from `Ask.Core.Error`:
+
+```haskell
+-- Attempt optional JWT authentication without failing public requests
+optionalSubject :: Request -> App (Maybe Text)
+optionalSubject req = do
+  eClaims <- tryHttpError (requireAttribute @JwtClaims req)
+  pure (either (const Nothing) (Just . (.subject)) eClaims)
+
+-- Fallback handler when a primary lookup aborts
+fetchProfileWithFallback :: AppHandler
+fetchProfileWithFallback req =
+  catchHttpError (fetchPrimaryProfile req) $ \err -> do
+    logWarnFields "Primary profile lookup failed, using fallback"
+      [ ("status", toJSON err.status)
+      , ("code", toJSON err.code)
+      ]
+    fetchFallbackProfile req
+```
+
+Because `tryHttpError` and `catchHttpError` catch **only** `HttpError`, genuine system failures (`IOException`, `DbQueryError`) and asynchronous exceptions (`SomeAsyncException`) still propagate normally.
+
+## Default Exception Rendering and `APP_DEBUG`
+
+Whenever a synchronous exception escapes your route handler, `defaultExceptionHandler :: Bool -> ExceptionHandler` renders the HTTP response:
+
+1. If `fromException @HttpError ex` matches `Just httpErr`, Ask returns `jsonResponse httpErr.status httpErr`.
+2. For any other synchronous exception (`DbQueryError`, `DbDecodeError`, `ConfigError`, `ContainerError`, `IOException`, etc.), Ask returns HTTP `500` with `code = "INTERNAL_SERVER_ERROR"` and `message = "Internal Server Error"`.
+3. When `APP_DEBUG=true` (`debugMode = True`), `defaultExceptionHandler` attaches `Just (Aeson.String (T.pack (displayException ex)))` under `"details"` so developers see the exact exception diagnostic immediately in Postman or `curl`. When `APP_DEBUG=false`, `"details"` is always `Nothing` so internal file paths, SQL fragments, or hostnames never leak to clients.
+
+### Asynchronous Exception Safety
+
+Across `toWaiApplicationWith`, `corsMiddleware`, `requestLoggerMiddleware`, and `exceptionHandlerMiddleware`, Ask always checks `fromException @SomeAsyncException ex` before catching synchronous errors. Asynchronous exceptions (client disconnects, Warp timeouts, `killThread`, and graceful shutdown signals) are always rethrown immediately.
+
+### Automatic CORS Headers on Error Responses
+
+A notorious frustration when building SPAs is receiving a `401`, `404`, `422`, or `500` response that lacks `Access-Control-Allow-Origin`, causing the browser to block JavaScript from reading your structured JSON error message. Ask solves this automatically: `toWaiApplicationWith` stores the active `ExceptionHandler` inside `RequestAttributes`, and `corsMiddleware` renders downstream exceptions with that exact handler before attaching CORS response headers.
+
+## Customizing the Global `ExceptionHandler`
+
+You can override the default exception renderer via `useExceptionHandler` inside `configureApp`. Because `ExceptionHandler` is simply `SomeException -> Response`, you can translate database unique constraint errors, foreign key violations, or third-party client exceptions into clean HTTP responses globally:
+
+```haskell
+import Ask
+import Control.Exception (fromException)
+import Data.Text qualified as T
+
+appExceptionHandler :: Bool -> ExceptionHandler
+appExceptionHandler debugMode ex
+  | Just (httpErr :: HttpError) <- fromException ex =
+      jsonResponse httpErr.status httpErr
+  | Just (DbQueryError msg) <- fromException ex
+  , "UNIQUE constraint failed" `T.isInfixOf` msg || "duplicate key value" `T.isInfixOf` msg =
+      jsonResponse 409
+        (mkHttpError 409 "CONFLICT" "A record with that unique value already exists" Nothing)
+  | Just (DbQueryError msg) <- fromException ex
+  , "FOREIGN KEY constraint failed" `T.isInfixOf` msg || "violates foreign key constraint" `T.isInfixOf` msg =
+      jsonResponse 422
+        (mkHttpError 422 "INVALID_REFERENCE" "Referenced resource does not exist" Nothing)
+  | otherwise =
+      defaultExceptionHandler debugMode ex
+
+app :: AskApp
+app = configureApp $ do
+  useExceptionHandler (appExceptionHandler False)
+  ...
+```
+
+### Scoped Error Handling with `exceptionHandlerMiddleware`
+
+If one route group (such as a legacy webhook endpoint or an XML integration) needs a different error payload format without changing the rest of your JSON API, wrap just that route group with `exceptionHandlerMiddleware customHandler`:
+
+```haskell
+group "/webhooks/legacy" $ do
+  useMiddleware (exceptionHandlerMiddleware legacyWebhookErrorHandler)
+  post "/events" WebhookController.handleLegacy
+```
+
+<Callout variant="tip">
+  Always keep `defaultExceptionHandler debugMode ex` as the final catch-all branch in any custom `ExceptionHandler` so standard `HttpError` values and unexpected `500` errors continue to render cleanly and respect `APP_DEBUG`.
+</Callout>

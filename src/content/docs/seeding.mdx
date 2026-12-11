@@ -1,0 +1,162 @@
+---
+title: Seeding & Fixtures
+section: Database
+description: Build idempotent database seeders, CLI --seed hooks, and deterministic test fixture builders in Ask.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+During local development, demos, and integration testing, you often need to populate your database with realistic sample records such as default admin accounts, reference categories, or sample authors and books. Because Ask exposes `loadConfig`, `withSqliteDb` / `withPostgresDb`, `runMigrationsFromDir`, `withDbTransaction`, and `QueryBuilder` as ordinary Haskell functions, writing clean, type-safe, idempotent seeders takes only a single module.
+
+## Creating a Database Seeder Module
+
+Create `src/<Namespace>/Database/Seeder.hs` and structure your seed logic inside an atomic `withDbTransaction` block so either the entire seed dataset commits cleanly or nothing is partially written:
+
+```haskell
+module LibraryApi.Database.Seeder
+  ( seedDatabase
+  , seedAuthorsAndBooks
+  ) where
+
+import Ask
+import Data.Function ((&))
+import Data.Int (Int64)
+import Data.Text (Text)
+
+seedDatabase :: Logger -> DbHandle -> IO ()
+seedDatabase logger db = do
+  writeLog logger Info "Running database seeders" []
+  seedAuthorsAndBooks logger db
+  writeLog logger Info "Database seeding completed" []
+
+seedAuthorsAndBooks :: Logger -> DbHandle -> IO ()
+seedAuthorsAndBooks logger db = withDbTransaction db $ \conn -> do
+  existing <- runCount conn (fromTable "authors")
+  if existing > 0
+    then writeLog logger Info "Authors table already populated, skipping seed" [("count", toJSON existing)]
+    else do
+      fowlerId <- runInsertReturningId conn "authors"
+        [ ("name", SqlText "Martin Fowler")
+        , ("bio",  SqlText "Chief Scientist at Thoughtworks and author of Refactoring.")
+        ]
+      beckId <- runInsertReturningId conn "authors"
+        [ ("name", SqlText "Kent Beck")
+        , ("bio",  SqlText "Creator of Extreme Programming and Test-Driven Development.")
+        ]
+
+      _ <- runInsert conn "books"
+        [ ("title",     SqlText "Refactoring")
+        , ("author_id", SqlInteger fowlerId)
+        , ("published", SqlBool True)
+        ]
+      _ <- runInsert conn "books"
+        [ ("title",     SqlText "Patterns of Enterprise Application Architecture")
+        , ("author_id", SqlInteger fowlerId)
+        , ("published", SqlBool True)
+        ]
+      _ <- runInsert conn "books"
+        [ ("title",     SqlText "Test Driven Development: By Example")
+        , ("author_id", SqlInteger beckId)
+        , ("published", SqlBool True)
+        ]
+      writeLog logger Info "Seeded sample authors and books" []
+```
+
+## Making Seeders Idempotent
+
+A good seeder should be safe to run multiple times without creating duplicate rows or crashing on unique constraints. Two patterns work reliably across both SQLite and PostgreSQL:
+
+1. **Table Count Guard**: For sample datasets during local development, check `runCount conn (fromTable "authors") > 0` before inserting, as shown above.
+2. **Natural-Key Upsert / Lookup**: For required system rows (such as roles, permissions, or a default admin user), query by a unique column (`whereEq "email" adminEmail`) or execute an `INSERT ... ON CONFLICT (email) DO NOTHING` statement so re-running the seeder inserts only newly added rows.
+
+```haskell
+ensureDefaultRole :: DbConnection -> Text -> IO Int64
+ensureDefaultRole conn roleName = do
+  rows <- runSelect @SqlRow conn (fromTable "roles" & selectCols ["id"] & whereEq "name" roleName & limitRows 1)
+  case rows of
+    (r : _) -> either (throwIO . DbDecodeError) pure (col @Int64 0 r)
+    []      -> runInsertReturningId conn "roles" [("name", SqlText roleName)]
+```
+
+## Wiring a `--seed` Flag in `app/Main.hs`
+
+Just like `runApp` inspects `--routes` from `System.Environment.getArgs`, you can extend `app/Main.hs` to support `--seed` using `withBootedApp`:
+
+```haskell
+module Main (main) where
+
+import Ask
+import Control.Monad (when)
+import LibraryApi.App (app)
+import LibraryApi.Database.Seeder (seedDatabase)
+import System.Environment (getArgs)
+import System.Exit (exitFailure)
+
+main :: IO ()
+main = do
+  args <- getArgs
+  if "--seed" `elem` args
+    then withBootedApp app $ \booted -> do
+      cfg    <- resolveDepIO @Config booted.container
+      logger <- resolveDepIO @Logger booted.container
+      db     <- resolveDepIO @DbHandle booted.container
+      let envName = getTextOr "APP_ENV" "development" cfg
+      when (envName == "production" && "--force" `notElem` args) $ do
+        writeLog logger Error "Refusing to seed in production without --force" []
+        exitFailure
+      seedDatabase logger db
+    else runApp app
+```
+
+Because `withBootedApp` loads `.env`, opens the database, runs pending migrations automatically, initializes `fast-logger`, and closes resources cleanly on exit, running the seeder is a single command:
+
+```sh
+cabal run library-api -- --seed
+```
+
+<Callout variant="warning">
+  Always guard development seeders with an `APP_ENV == "production"` check (requiring an explicit `--force` flag to override) so dummy accounts or sample records are never accidentally inserted into a live production database.
+</Callout>
+
+## Reusable Test Fixture Builders
+
+In integration tests, avoid inserting raw SQL tuples repeatedly across every `it` block. Create a small `test/<Namespace>/Fixtures.hs` module with typed helper functions that accept `DbHandle` (or `BootedApp`) and return the inserted domain records:
+
+```haskell
+module LibraryApi.Fixtures
+  ( fixtureAuthor
+  , fixtureBook
+  ) where
+
+import Ask
+import Data.Int (Int64)
+import Data.Text (Text)
+import LibraryApi.Domain.Author (Author (..))
+import LibraryApi.Domain.Book (Book (..))
+
+fixtureAuthor :: DbHandle -> Text -> IO Author
+fixtureAuthor db authorName = withDbTransaction db $ \conn -> do
+  aid <- runInsertReturningId conn "authors"
+    [ ("name", SqlText authorName)
+    , ("bio",  SqlNull)
+    ]
+  pure Author {id = aid, name = authorName, bio = Nothing}
+
+fixtureBook :: DbHandle -> Int64 -> Text -> Bool -> IO Book
+fixtureBook db aid bookTitle isPub = withDbTransaction db $ \conn -> do
+  bid <- runInsertReturningId conn "books"
+    [ ("title",     SqlText bookTitle)
+    , ("author_id", SqlInteger aid)
+    , ("published", SqlBool isPub)
+    ]
+  pure Book {id = bid, title = bookTitle, authorId = aid, published = isPub}
+```
+
+Inside `IntegrationSpec.hs`, extract `db <- resolveDepIO @DbHandle booted.container` and seed exactly the state each test scenario needs in two readable lines:
+
+```haskell
+db <- resolveDepIO @DbHandle booted.container
+author <- fixtureAuthor db "Martin Fowler"
+_      <- fixtureBook db author.id "Refactoring" True
+```

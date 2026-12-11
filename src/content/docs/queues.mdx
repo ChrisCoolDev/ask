@@ -1,0 +1,172 @@
+---
+title: Background Jobs & Queues
+section: Digging Deeper
+description: Offload slow tasks from HTTP requests with bounded STM TBQueue worker pools, graceful shutdown draining, retries, and synchronous test fakes.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+When a client submits `POST /api/v1/users` or `POST /api/v1/reports/export`, your API should return an HTTP response in milliseconds rather than making the user wait several seconds while an SMTP server delivers a welcome email, a PDF renders, or a webhook retries.
+
+Because Ask runs inside a persistent multi-threaded GHC process, you can build a rock-solid, bounded background job queue directly with `Control.Concurrent.STM.TBQueue` and supervise worker threads cleanly around `withBootedApp` so in-flight jobs always drain gracefully on `SIGTERM` or `SIGINT`.
+
+## Designing a Typed `JobQueue` Handle
+
+Start by defining a closed sum type for your application's background jobs and a small Handle record (`JobQueue`) so controllers and services never couple directly to queue internals:
+
+```haskell
+module MyApi.Jobs.Queue
+  ( AppJob (..)
+  , JobQueue (..)
+  , QueueRuntime (..)
+  , startJobWorkers
+  , mkInlineTestQueue
+  ) where
+
+import Ask
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.STM
+  ( TBQueue
+  , TVar
+  , atomically
+  , newTBQueueIO
+  , newTVarIO
+  , readTBQueue
+  , readTVar
+  , retry
+  , tryReadTBQueue
+  , writeTBQueue
+  , writeTVar
+  )
+import Control.Exception (SomeAsyncException, SomeException, bracket, displayException, fromException, throwIO, try)
+import Data.Aeson (toJSON)
+import Data.Int (Int64)
+import Data.Text (Text)
+import Data.Text qualified as T
+
+data AppJob
+  = SendWelcomeEmail !Int64 !Text
+  | GenerateMonthlyReport !Int64
+  deriving stock (Eq, Show)
+
+newtype JobQueue = JobQueue
+  { enqueue :: AppJob -> IO ()
+  }
+
+data QueueRuntime = QueueRuntime
+  { queueHandle :: !JobQueue
+  , shutdown    :: !(IO ())
+  }
+```
+
+## Bounded Backpressure, Worker Pool, and Graceful Draining
+
+Using a **bounded** `TBQueue` (rather than an unbounded `TQueue`) provides automatic backpressure if producers outpace workers, preventing unbounded memory growth. Pairing it with a `stoppingRef :: TVar Bool` and per-worker completion `MVar ()` signals guarantees that on `SIGTERM`:
+
+1. Warp stops accepting new HTTP requests and finishes in-flight handlers.
+2. `shutdown` flips `stoppingRef` to `True`.
+3. Each worker thread drains every job still remaining in `TBQueue`, finishes its current job, and signals its `doneVar`.
+4. Only after every worker exits does `withBootedApp` close `DbHandle` and flush `fast-logger`.
+
+```haskell
+startJobWorkers ::
+  Int ->                  -- Max queue capacity
+  Int ->                  -- Number of concurrent worker threads
+  Logger ->
+  (AppJob -> IO ()) ->    -- Job executor callback
+  IO QueueRuntime
+startJobWorkers capacity workerCount logger executeJob = do
+  q <- newTBQueueIO (fromIntegral (max 1 capacity))
+  stopping <- newTVarIO False
+  doneVars <- mapM (\_ -> newEmptyMVar) [1 .. max 1 workerCount]
+
+  let runWorker :: MVar () -> IO ()
+      runWorker doneVar = loop `finally` putMVar doneVar ()
+        where
+          loop = do
+            mJob <- atomically $ do
+              mItem <- tryReadTBQueue q
+              case mItem of
+                Just job -> pure (Just job)
+                Nothing -> do
+                  isStopping <- readTVar stopping
+                  if isStopping then pure Nothing else retry
+            case mJob of
+              Nothing -> pure ()
+              Just job -> do
+                runWithRetry 3 job
+                loop
+
+      runWithRetry :: Int -> AppJob -> IO ()
+      runWithRetry attemptsLeft job = do
+        res <- try @SomeException (executeJob job)
+        case res of
+          Right () ->
+            writeLog logger Info "Background job succeeded" [("job", toJSON (show job))]
+          Left ex -> case fromException @SomeAsyncException ex of
+            Just _ -> throwIO ex
+            Nothing ->
+              if attemptsLeft > 1
+                then do
+                  writeLog logger Warn "Background job failed, retrying"
+                    [ ("job", toJSON (show job))
+                    , ("attempts_left", toJSON (attemptsLeft - 1))
+                    , ("error", toJSON (T.pack (displayException ex)))
+                    ]
+                  threadDelay 500_000 -- 500ms backoff
+                  runWithRetry (attemptsLeft - 1) job
+                else
+                  writeLog logger Error "Background job exhausted retries"
+                    [ ("job", toJSON (show job))
+                    , ("error", toJSON (T.pack (displayException ex)))
+                    ]
+
+  mapM_ (forkIO . runWorker) doneVars
+
+  let stopAll = do
+        atomically (writeTVar stopping True)
+        mapM_ takeMVar doneVars
+
+  pure
+    QueueRuntime
+      { queueHandle = JobQueue (\job -> atomically (writeTBQueue q job))
+      , shutdown    = stopAll
+      }
+```
+
+## Wiring Workers with `withBootedApp` and `bracket`
+
+Start the worker pool inside `Main.hs` (or inside a `ServiceProvider` combined with `withBootedApp`) so the queue lives inside the lifetime of `DbHandle` and `Logger`:
+
+```haskell
+-- In a Service or Controller:
+exportReport :: AppHandler
+exportReport req = do
+  claims <- requireAttribute @JwtClaims req
+  queue  <- resolve @JobQueue
+  liftIO (queue.enqueue (GenerateMonthlyReport 42))
+  json 202 (object ["status" .= ("queued" :: Text)])
+```
+
+Returning HTTP `202 Accepted` signals to API clients that the request was validated and accepted for asynchronous processing.
+
+## Synchronous Fake Queue for Deterministic Tests
+
+Testing asynchronous background threads in unit and HTTP integration tests can cause flaky race conditions. Because `JobQueue` is a plain Handle, swap in a synchronous inline fake or recording spy during tests:
+
+```haskell
+mkInlineTestQueue :: (AppJob -> IO ()) -> JobQueue
+mkInlineTestQueue executor = JobQueue executor
+
+mkRecordingQueue :: IO (JobQueue, IO [AppJob])
+mkRecordingQueue = do
+  ref <- newIORef []
+  let q = JobQueue (\job -> atomicModifyIORef' ref (\xs -> (job : xs, ())))
+  pure (q, reverse <$> readIORef ref)
+```
+
+<Callout variant="note">
+  An in-process `TBQueue` is ideal for ephemeral tasks (emails, webhooks, cache warming, notifications) and keeps deployment ultra-simple. If your jobs must survive a hard process crash or distribute across multiple worker machines, back the exact same `JobQueue` Handle interface with a PostgreSQL `jobs` table (`SELECT ... FOR UPDATE SKIP LOCKED`) or Redis/RabbitMQ so none of your controllers or services change.
+</Callout>

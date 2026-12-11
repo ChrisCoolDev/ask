@@ -1,0 +1,236 @@
+---
+title: Service Providers
+section: Architecture Concepts
+description: Organize application bootstrapping, service container registrations, dependency ordering, and modular domain routes with ServiceProvider and AppServiceProvider.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Service providers are the central organizing mechanism for bootstrapping an Ask application. Rather than dumping every repository constructor, external API client, JWT configuration loader, and route group into a single monolithic `App.hs` file, Ask lets you encapsulate each vertical domain or infrastructure concern inside a clean `ServiceProvider` module.
+
+If you have used Laravel's `AppServiceProvider` and custom service providers, Ask's model will feel immediately familiar: every provider contributes dependency bindings to the `Container` and, optionally, scoped HTTP routes to the `Router`.
+
+## The Default `AppServiceProvider`
+
+When you scaffold a new project with `ask new books-api`, Ask creates `src/BooksApi/Providers/AppServiceProvider.hs` as your central wiring file:
+
+```haskell
+module BooksApi.Providers.AppServiceProvider
+  ( appProviders
+  ) where
+
+import Ask (ContainerBuilder)
+import BooksApi.Services.AuthorService (registerAuthorService)
+import BooksApi.Services.BookService (registerBookService)
+-- [ask:provider-imports]
+
+appProviders :: ContainerBuilder ()
+appProviders = do
+  registerAuthorService
+  registerBookService
+  -- [ask:providers]
+  pure ()
+```
+
+In `src/BooksApi/App.hs`, you mount `appProviders` by calling `register appProviders`. Internally, `register` is simply a convenient shorthand for `registerProvider ((emptyProvider "app") {register = builder})`.
+
+Whenever you generate a new resource with `ask make:resource Review`, `ask-cli` automatically inserts the import above `-- [ask:provider-imports]` and `registerReviewService` above `-- [ask:providers]`. Because `AppServiceProvider` is ordinary Haskell `do` notation, you can reorder registration lines freely whenever one service depends on another.
+
+## Auto-Seeded Framework Dependencies
+
+Before Ask executes the first user provider, `withBootedAppWith` automatically populates the seed `Container` with up to three core framework handles:
+
+1. **`Config`**: Always registered from `.env` merged with process environment variables (or the test `Config` passed to `withBootedAppWith`).
+2. **`Logger`**: Always registered from `withFastLogger` configured with your `LOG_FORMAT` and `LOG_LEVEL` (or the `mkMemoryLogger` / `mkNoopLogger` passed to `withBootedAppWith`).
+3. **`DbHandle`**: Registered automatically whenever `useDatabase` is configured in `App.hs`, **after** any pending `.sql` migrations have executed cleanly.
+
+Because these three handles are seeded first, every provider can immediately call `resolveIn @Config`, `resolveIn @Logger`, and `resolveIn @DbHandle` without wiring boilerplate.
+
+## Writing Modular `ServiceProvider` Units
+
+For small APIs with three to six resources, keeping registrations in `AppServiceProvider.hs` and routes in `Routes/Api.hs` is clean and fast. Once an application expands across distinct business domains (such as Authentication, Billing, Notifications, Catalog, and Admin), bundling each domain's container registrations and HTTP routes into a self-contained `ServiceProvider` keeps your codebase modular and easy to reason about.
+
+`Ask.Application` defines `ServiceProvider` as a lightweight record:
+
+```haskell
+data ServiceProvider = ServiceProvider
+  { name     :: !Text
+  , register :: !(ContainerBuilder ())
+  , routes   :: !(RouteBuilder Container ())
+  }
+```
+
+Always construct providers starting from `emptyProvider :: Text -> ServiceProvider` so future additive fields remain backwards-compatible. You may populate `register`, `routes`, or both.
+
+### Example: Self-Contained Billing Provider
+
+Here is a complete feature provider that validates its required environment configuration at boot, registers an external payment client, wires its repository and service, and exposes its own `/api/v1/billing` endpoints:
+
+```haskell
+module Billing.Provider
+  ( billingProvider
+  ) where
+
+import Ask
+import Billing.Controllers.InvoiceController qualified as InvoiceController
+import Billing.Repositories.InvoiceRepository (mkSqlInvoiceRepository)
+import Billing.Services.InvoiceService (mkInvoiceService)
+import Billing.Services.StripeClient (StripeClient, StripeConfig (..), mkStripeClient)
+import Control.Exception (throwIO)
+
+billingProvider :: ServiceProvider
+billingProvider =
+  (emptyProvider "billing")
+    { register = do
+        cfg    <- resolveIn @Config
+        db     <- resolveIn @DbHandle
+        logger <- resolveIn @Logger
+        secret <- either (liftIO . throwIO) pure (getText "STRIPE_SECRET_KEY" cfg)
+
+        let stripeCfg = StripeConfig {secretKey = secret}
+        stripeClient <- liftIO (mkStripeClient stripeCfg)
+
+        let invoiceRepo = mkSqlInvoiceRepository db
+            invoiceSvc  = mkInvoiceService logger invoiceRepo stripeClient
+
+        singleton stripeCfg
+        singleton stripeClient
+        singleton invoiceRepo
+        singleton invoiceSvc
+
+    , routes =
+        group "/api/v1/billing" $ do
+          apiResource "/invoices" InvoiceController.resource
+    }
+```
+
+### Example: Infrastructure-Only Provider (No Routes)
+
+Providers do not need to declare routes. Infrastructure providers commonly register shared technical handles (such as a `JwtConfig`, an STM `CacheHandle`, an outbound HTTP `Manager`, or an event bus) that downstream domain providers resolve:
+
+```haskell
+module Auth.JwtProvider
+  ( jwtProvider
+  ) where
+
+import Ask
+import Control.Exception (throwIO)
+import Data.Text.Encoding qualified as TE
+
+jwtProvider :: ServiceProvider
+jwtProvider =
+  (emptyProvider "jwt")
+    { register = do
+        cfg    <- resolveIn @Config
+        secret <- either (liftIO . throwIO) pure (getText "JWT_SECRET" cfg)
+        let leeway = either (const 30) id (getIntOr "JWT_LEEWAY_SECONDS" 30 cfg)
+            jwtCfg =
+              (defaultJwtConfig (TE.encodeUtf8 secret))
+                { leewaySeconds = leeway
+                , issuer = Just (getTextOr "APP_NAME" "ask-api" cfg)
+                }
+        singleton jwtCfg
+    }
+```
+
+### Parameterized Providers for Protected Routes
+
+When a feature provider needs middleware configured from runtime values (such as `JwtConfig` or a `RateLimitConfig`), you can either pass configuration in or combine your provider with `useRoutesWith` in `App.hs`:
+
+```haskell
+module CommerceApi.App (app) where
+
+import Ask
+import Ask.Db.Postgres (postgresFromEnv)
+import Auth.JwtProvider (jwtProvider)
+import Auth.Provider (authProvider)
+import Billing.Provider (billingProvider)
+import Catalog.Provider (catalogProvider)
+import CommerceApi.Providers.AppServiceProvider (appProviders)
+import CommerceApi.Routes.Api (apiRoutes)
+
+app :: AskApp
+app = configureApp $ do
+  useAppName "commerce-api"
+  useDatabase (postgresFromEnv "postgres://postgres:postgres@localhost:5432/commerce")
+  registerProviders
+    [ jwtProvider
+    , authProvider
+    , billingProvider
+    , catalogProvider
+    ]
+  register appProviders
+  requireDependency @JwtConfig
+  requireDependency @InvoiceService
+  useRoutes apiRoutes
+```
+
+## Two-Phase Boot Ordering
+
+Ask processes registered providers in two strictly separated phases during startup:
+
+### Phase 1: Sequential Registration
+
+Every provider's `register :: ContainerBuilder ()` executes sequentially in the exact order registered inside `configureApp`. Because all providers share the same evolving `Container`:
+
+- Earlier infrastructure providers (`jwtProvider`, `cacheProvider`) run first so their singletons are already available via `resolveIn`.
+- Domain providers (`billingProvider`) can safely call `resolveIn @AuthService` or `resolveIn @JwtConfig` as long as `authProvider` and `jwtProvider` appear earlier in the list.
+- If a provider calls `resolveIn` for a service registered *later*, boot halts immediately with `MissingDependency`, making ordering bugs immediately obvious before traffic arrives.
+
+### Phase 2: Validation and Route Compilation
+
+Only after **all** providers finish registering their bindings does Ask proceed to:
+
+1. Run `validateContainerIO` against every `requireDependency @T` check.
+2. Evaluate any `useRoutesWith` factories against the completed `Container`.
+3. Merge every provider's `routes` alongside `useRoutes` and compile them into a single immutable Segment Trie `Router`.
+
+Because route compilation happens after all registrations complete, a handler inside `authProvider.routes` can safely call `resolve @BillingService` even though `authProvider` was registered before `billingProvider`.
+
+## Conditional and Environment-Aware Providers
+
+Because `ContainerBuilder` has full access to `Config`, a provider can adapt its bindings automatically between local development and production environments without changing `App.hs`:
+
+```haskell
+mailProvider :: ServiceProvider
+mailProvider =
+  (emptyProvider "mail")
+    { register = do
+        cfg    <- resolveIn @Config
+        logger <- resolveIn @Logger
+        let driver = getTextOr "MAIL_DRIVER" "log" cfg
+        case driver of
+          "smtp" -> do
+            host <- either (liftIO . throwIO) pure (getText "SMTP_HOST" cfg)
+            singleton (mkSmtpMailer host logger)
+          _ ->
+            singleton (mkLogMailer logger)
+    }
+```
+
+In local development (`MAIL_DRIVER=log`), emails are printed neatly to structured logs. In production (`MAIL_DRIVER=smtp`), the exact same `Mailer` Handle sends real SMTP messages without modifying a single service or controller.
+
+## Testing with Provider Overrides
+
+Because providers execute sequentially and later `singleton` bindings replace earlier ones of the same type, you can swap individual external collaborators during integration tests simply by appending a test provider to `app.providers`:
+
+```haskell
+overrideBillingTestApp :: AskApp -> AskApp
+overrideBillingTestApp baseApp =
+  baseApp
+    { dbOpener = Just sqliteInMemory
+    , providers =
+        baseApp.providers
+          <> [ (emptyProvider "test-overrides")
+                 { register = singleton mkFakeStripeClient
+                 }
+             ]
+    }
+```
+
+Note one subtle detail: if `InvoiceService` captured `stripeClient` directly inside `billingProvider.register` before `"test-overrides"` ran, replacing `StripeClient` afterward will not retroactively alter the already-constructed `InvoiceService` closure. To swap a collaborator cleanly in integration tests, either place the override provider immediately after `stripeProvider` (before `billingProvider`), or replace `InvoiceService` directly in your test override provider.
+
+<Callout variant="tip">
+  Authoring a reusable Hackage package for Ask? Exporting a `ServiceProvider` gives consumers a single-line `registerProvider myPkgProvider` setup. See [Package Development](/docs/package-development) for packaging conventions.
+</Callout>

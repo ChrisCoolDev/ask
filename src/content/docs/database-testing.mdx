@@ -1,0 +1,201 @@
+---
+title: Database Testing
+section: Testing
+description: Test SQL repositories, .sql migrations and rollbacks, constraints, nested savepoints, FromSqlRow decoders, pure QueryBuilder rendering, and PostgreSQL CI databases in Ask.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+In-memory repository fakes make service tests blazing fast, but they cannot catch a misspelled SQL column name, a missing `NOT NULL` constraint, an off-by-one `col` index inside `FromSqlRow`, or a broken `FOREIGN KEY` cascade. Every Ask project should pair fast service unit tests with real database tests that execute your SQL queries and `.sql` migrations against a live SQL engine.
+
+Ask provides three clean tools for database testing:
+
+1. **`withSqliteDb inMemorySqliteConfig`** (`Ask.Db.Sqlite`): Opens a fresh, isolated `:memory:` SQLite database per test case with `PRAGMA foreign_keys = ON` and automatic `bracket` cleanup.
+2. **Pure `QueryBuilder` SQL renderers** (`renderSelect`, `renderCount`, `renderInsert`, `renderUpdate`, `renderDelete`): Verify generated SQL and bind parameters for both `SqliteDialect` and `PostgresDialect` with zero database I/O.
+3. **`withPostgresDb`** (`Ask.Db.Postgres`): Runs integration tests against a dedicated PostgreSQL test database in CI whenever your schema relies on PostgreSQL-specific features.
+
+## Testing Repositories Against `inMemorySqliteConfig`
+
+Wrap each repository spec in `withSqliteDb inMemorySqliteConfig` (or use Hspec's `around` hook to factor out setup cleanly). Every `it` block gets a completely clean database instance so tests can run in parallel without interfering with each other:
+
+```haskell
+module BooksApi.RepositorySpec (spec) where
+
+import Ask
+import Ask.Db.Sqlite (inMemorySqliteConfig, withSqliteDb)
+import BooksApi.Domain.Book (Book (..))
+import BooksApi.Repositories.BookRepository (BookRepository (..), mkSqlBookRepository)
+import Test.Hspec
+
+withMigratedDb :: (DbHandle -> IO ()) -> IO ()
+withMigratedDb action =
+  withSqliteDb inMemorySqliteConfig $ \db -> do
+    applied <- runMigrationsFromDir db "migrations"
+    applied `shouldNotBe` []
+    action db
+
+spec :: Spec
+spec = around withMigratedDb $ describe "BookRepository (SQLite)" $ do
+  it "persists, retrieves, updates, paginates, and deletes books" $ \db -> do
+    let repo = mkSqlBookRepository db
+
+    created <- repo.create "Programming in Haskell" (Just "Second Edition")
+    created.id `shouldBe` 1
+
+    fetched <- repo.findById created.id
+    fetched `shouldBe` Just created
+
+    paged <- repo.listPaginated (PageRequest {page = 1, perPage = 10})
+    paged.items `shouldBe` [created]
+    paged.meta.total `shouldBe` 1
+
+    deleted <- repo.deleteById created.id
+    deleted `shouldBe` True
+
+    afterDelete <- repo.findById created.id
+    afterDelete `shouldBe` Nothing
+```
+
+Because `:memory:` SQLite operates entirely in RAM, running 50 repository specs with full schema migrations typically finishes in under 100 milliseconds.
+
+## Testing Migrations, Idempotency, and Rollbacks
+
+Include a dedicated migration integrity test in every project to confirm that:
+
+1. Every `.sql` file in `migrations/` parses cleanly without syntax errors or empty `-- +ask Up` sections.
+2. Running `runMigrations` twice is strictly idempotent (the second run returns `[]`).
+3. `migrationStatus` reports every version as `applied = True`.
+4. `rollbackLastMigration` executes your `-- +ask Down` SQL cleanly and re-applying `runMigrations` succeeds afterward.
+
+```haskell
+import Data.List (sortOn)
+
+it "applies migrations idempotently and supports clean rollback + re-apply" $
+  withSqliteDb inMemorySqliteConfig $ \db -> do
+    migs <- loadMigrationsFromDir "migrations"
+    migs `shouldNotBe` []
+
+    applied1 <- runMigrations db migs
+    length applied1 `shouldBe` length migs
+
+    -- Second execution must apply zero migrations
+    applied2 <- runMigrations db migs
+    applied2 `shouldBe` []
+
+    -- Verify status reporting
+    statuses <- migrationStatus db migs
+    all (.applied) statuses `shouldBe` True
+
+    -- Roll back the latest migration and re-apply it
+    let latestVersion = (last (sortOn (.version) migs)).version
+    rolled <- rollbackLastMigration db migs
+    rolled `shouldBe` Just latestVersion
+
+    reapplied <- runMigrations db migs
+    reapplied `shouldBe` [latestVersion]
+```
+
+## Testing Unique Constraints and Foreign Keys
+
+Because `inMemorySqliteConfig` enables `PRAGMA foreign_keys = ON` automatically, you can test database-level integrity guarantees directly by asserting `DbQueryError`:
+
+```haskell
+isDbQueryError :: DbError -> Bool
+isDbQueryError (DbQueryError _) = True
+isDbQueryError _                = False
+
+it "rejects duplicate ISBNs via UNIQUE constraint" $ \db -> do
+  let repo = mkSqlBookRepository db
+  _ <- repo.createWithIsbn "Book One" "978-0131103627"
+  repo.createWithIsbn "Book Two" "978-0131103627" `shouldThrow` isDbQueryError
+```
+
+## Testing Atomic Transactions and Nested Savepoints
+
+Verify both top-level transaction rollbacks (nothing committed when an exception fires) and nested savepoint isolation (inner failure rolls back only the inner `withDbTransaction` while the outer transaction commits):
+
+```haskell
+import Control.Exception (SomeException, throwIO, try)
+
+it "rolls back failed inner savepoint while committing outer work" $ \db -> do
+  withDbTransaction db $ \conn -> do
+    _ <- runInsert conn "books" [("title", SqlText "Outer Book")]
+    _ <- try @SomeException $
+      withDbTransaction db $ \innerConn -> do
+        _ <- runInsert innerConn "books" [("title", SqlText "Inner Book")]
+        throwIO (userError "simulated inner failure")
+    pure ()
+
+  total <- withDbConnection db $ \conn -> runCount conn (fromTable "books")
+  total `shouldBe` 1
+```
+
+## Pure `FromSqlRow` Decoder Tests
+
+Because `SqlRow` is constructed purely via `sqlRow :: [SqlValue] -> SqlRow`, you can test every `FromSqlRow` instance (including nullable columns, type mismatches, and missing column bounds errors) in pure unit tests with zero database setup:
+
+```haskell
+describe "FromSqlRow Book" $ do
+  it "decodes valid rows including nullable description" $ do
+    let row = sqlRow [SqlInteger 7, SqlText "Haskell", SqlNull, SqlBool True]
+    fromSqlRow @Book row
+      `shouldBe` Right Book {id = 7, title = "Haskell", description = Nothing, published = True}
+
+  it "returns Left when a required column has the wrong SQL type" $ do
+    let badRow = sqlRow [SqlText "not-an-int", SqlText "Haskell", SqlNull, SqlBool True]
+    fromSqlRow @Book badRow `shouldSatisfy` isLeft
+```
+
+## Pure `QueryBuilder` SQL Dialect Tests
+
+`renderSelect`, `renderCount`, `renderInsert`, `renderInsertReturning`, `renderUpdate`, and `renderDelete` are completely pure functions accepting a `SqlDialect`. Use them to assert exact SQL quoting, `LIKE` wildcard escaping, and placeholder numbering for both `SqliteDialect` (`?`) and `PostgresDialect` (`$1, $2, ...`):
+
+```haskell
+import Data.Function ((&))
+
+it "renders numbered PostgreSQL placeholders and escapes LIKE metacharacters" $ do
+  let q =
+        fromTable "books"
+          & selectCols ["id", "title"]
+          & whereEq "published" True
+          & whereContains "title" "100%_off"
+          & orderByCol "id" Desc
+          & limitRows 10
+          & offsetRows 20
+
+  renderSelect PostgresDialect q
+    `shouldBe`
+      ( "SELECT \"id\", \"title\" FROM \"books\" WHERE \"published\" = $1 AND \"title\" LIKE $2 ORDER BY \"id\" DESC LIMIT 10 OFFSET 20"
+      , [SqlBool True, SqlText "%100\\%\\_off%"]
+      )
+```
+
+## Running Real PostgreSQL Suites in CI
+
+When your production application uses `ask-db-postgres` and relies on PostgreSQL-specific DDL (`BIGINT GENERATED ALWAYS AS IDENTITY`, `TIMESTAMPTZ`, `JSONB`, partial indexes, or `pg_advisory_xact_lock`), always run a PostgreSQL database suite in CI alongside fast local SQLite tests.
+
+Gate the PostgreSQL spec cleanly on a `TEST_DATABASE_URL` environment variable so local developers without PostgreSQL running still see a green test suite, while CI provisions a `postgres:16` service container and runs the full suite:
+
+```haskell
+import Ask.Db.Postgres (defaultPostgresConfig, withPostgresDb)
+import Data.Text qualified as T
+import System.Environment (lookupEnv)
+
+postgresSpec :: Spec
+postgresSpec = describe "PostgreSQL Integration" $ do
+  it "runs migrations and CRUD queries against real PostgreSQL" $ do
+    mUrl <- lookupEnv "TEST_DATABASE_URL"
+    case mUrl of
+      Nothing -> pendingWith "Set TEST_DATABASE_URL to run PostgreSQL integration tests"
+      Just rawUrl ->
+        withPostgresDb (defaultPostgresConfig (T.pack rawUrl)) $ \db -> do
+          -- Wrap each test case in a transaction that intentionally rolls back,
+          -- or truncate tables between tests for clean isolation:
+          _ <- runMigrationsFromDir db "migrations"
+          ...
+```
+
+<Callout variant="tip">
+  For maximum speed on PostgreSQL test suites, apply migrations once before the spec suite starts and either truncate affected tables (`TRUNCATE books, authors RESTART IDENTITY CASCADE`) between specs or wrap each read/write test inside a transaction that rolls back at the end of the `it` block.
+</Callout>

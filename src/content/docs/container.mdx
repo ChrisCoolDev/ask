@@ -1,0 +1,244 @@
+---
+title: Service Container
+section: Architecture Concepts
+description: Master Ask's TypeRep-indexed IoC Container, ContainerBuilder, boot-time dependency validation, zero-lookup route factories, and compile-time Has injection.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+The Ask service container is a lightweight, type-safe dependency registry designed to wire your application's repositories, domain services, configuration records, and external clients in one predictable place. Just like Laravel's IoC container, it frees your controllers from manually constructing deep dependency trees while preserving complete testability.
+
+Ask pairs two interoperable dependency injection mechanisms on top of `AskM env a`:
+
+1. **The Runtime IoC `Container` (`Ask.Core.Container`)**: A `Map TypeRep Dynamic` registry wired during startup with `ContainerBuilder` and consumed inside `AppHandler` via `resolve @MyService`.
+2. **Compile-Time `Has` Constraints (`Ask.Core.DI`)**: A static typeclass (`Has dep env => AskM env a`) used by framework helpers (`logInfo`, `withDb`, `inTransaction`, `configRequired`) so they work seamlessly with any environment record.
+
+Because `Ask.Core.Container` supplies the polymorphic instance `Typeable dep => Has dep Container`, every `Has`-constrained framework function works out of the box inside `AppHandler` (`Request -> AskM Container Response`) with zero glue code.
+
+## Registering Dependencies with `ContainerBuilder`
+
+During application boot, Ask runs your `ServiceProvider` registration blocks inside `ContainerBuilder ()`. Under the hood, `ContainerBuilder` is a state-and-IO monad (`Container -> IO (a, Container)`) with a `MonadIO` instance, which means you can perform `IO` setup work (opening TLS HTTP managers, initializing STM rate limiters, loading signing keys, or warming caches) directly while assembling your dependency graph.
+
+### Binding Singletons (`singleton`)
+
+The primary registration primitive is `singleton :: Typeable a => a -> ContainerBuilder ()`. Each binding is indexed by its exact Haskell `TypeRep`. Registering a second value of the exact same type replaces the earlier binding cleanly, making it straightforward to override production handles with fakes in integration tests.
+
+```haskell
+module BooksApi.Services.BookService
+  ( BookService (..)
+  , mkBookService
+  , registerBookService
+  ) where
+
+import Ask
+import BooksApi.Domain.Book (Book (..), CreateBookInput (..))
+import BooksApi.Repositories.BookRepository (BookRepository (..), mkSqlBookRepository)
+import Data.Int (Int64)
+import Data.Text qualified as T
+
+data BookService = BookService
+  { listBooks  :: IO [Book]
+  , getBook    :: Int64 -> IO (Maybe Book)
+  , createBook :: CreateBookInput -> IO Book
+  , deleteBook :: Int64 -> IO Bool
+  }
+
+mkBookService :: Logger -> BookRepository -> BookService
+mkBookService logger repo =
+  BookService
+    { listBooks  = repo.listAll
+    , getBook    = repo.findById
+    , createBook = \inp -> do
+        book <- repo.create (T.strip inp.title)
+        writeLog logger Info "Book created" [("id", toJSON book.id)]
+        pure book
+    , deleteBook = repo.deleteById
+    }
+
+registerBookService :: ContainerBuilder ()
+registerBookService = do
+  db     <- resolveIn @DbHandle
+  logger <- resolveIn @Logger
+  let repo = mkSqlBookRepository db
+      svc  = mkBookService logger repo
+  singleton repo
+  singleton svc
+```
+
+Notice why we register **both** `repo` and `svc`: `BookController` resolves `BookService`, while another service (such as `AuditService` or `ExportService`) can resolve `BookRepository` directly if it needs read-only access without creating circular dependencies between services.
+
+### Resolving Earlier Bindings (`resolveIn` and `tryResolveIn`)
+
+Inside `ContainerBuilder`, pull previously registered dependencies (including the auto-seeded `Config`, `Logger`, and `DbHandle`) with `resolveIn @T`:
+
+- `resolveIn @T :: Typeable a => ContainerBuilder a`: Fetches `T` from the container built so far. If `T` has not been registered yet, boot halts immediately by throwing `MissingDependency "T"`.
+- `tryResolveIn @T :: Typeable a => ContainerBuilder (Maybe a)`: Returns `Nothing` when an optional collaborator (such as a `CacheHandle` or `MetricsHandle`) is not registered, letting you build graceful fallbacks:
+
+```haskell
+registerCatalogService :: ContainerBuilder ()
+registerCatalogService = do
+  db     <- resolveIn @DbHandle
+  logger <- resolveIn @Logger
+  mCache <- tryResolveIn @CacheHandle
+  let rawRepo = mkSqlBookRepository db
+      repo    = maybe rawRepo (`withBookCache` rawRepo) mCache
+  singleton (mkCatalogService logger repo)
+```
+
+### Constructing and Registering in One Step (`provide`)
+
+When you factor initialization into a helper action returning `ContainerBuilder MyService`, pass it to `provide :: Typeable a => ContainerBuilder a -> ContainerBuilder ()`, which runs the builder and binds the returned value via `singleton` automatically:
+
+```haskell
+buildJwtConfig :: ContainerBuilder JwtConfig
+buildJwtConfig = do
+  cfg <- resolveIn @Config
+  case getText "JWT_SECRET" cfg of
+    Left err -> liftIO (throwIO err)
+    Right secret ->
+      pure (defaultJwtConfig (TE.encodeUtf8 secret))
+
+appProviders :: ContainerBuilder ()
+appProviders = do
+  provide buildJwtConfig
+  registerAuthService
+  registerBookService
+```
+
+### Avoiding Type Collisions with `newtype` Wrappers
+
+Because `Container` keys every binding by its Haskell `TypeRep`, **never** register bare primitive types like `Text`, `ByteString`, `Int`, or `Bool` directly into the container. If one provider registers a `Text` API key and another registers a `Text` webhook secret, the second `singleton` will silently overwrite the first.
+
+Always wrap configuration values and distinct handles in dedicated `newtype`s:
+
+```haskell
+newtype StripeApiKey = StripeApiKey { unStripeApiKey :: Text }
+newtype WebhookSecret = WebhookSecret { unWebhookSecret :: BS.ByteString }
+
+-- Safe: distinct TypeReps that can never collide
+singleton (StripeApiKey stripeKey)
+singleton (WebhookSecret webhookSecret)
+```
+
+Likewise, if your application connects to two separate databases (for example a primary OLTP PostgreSQL database and a read-only analytics replica), wrap the secondary `DbHandle` in `newtype AnalyticsDb = AnalyticsDb { unAnalyticsDb :: DbHandle }` so the primary `DbHandle` remains unambiguous for `withDb` and `inTransaction`.
+
+## Resolving Services in Controllers
+
+Ask defines `type App = AskM Container` and `type AppHandler = Request -> App Response`. Inside any controller handler or middleware running in `App`, use `resolve` or `tryResolve`:
+
+```haskell
+showBook :: AppHandler
+showBook req = do
+  bookId <- requireParam @Int64 "id" req
+  svc    <- resolve @BookService
+  mBook  <- liftIO (svc.getBook bookId)
+  book   <- orAbortNotFound "Book not found" mBook
+  ok book
+```
+
+`Ask.Core.Container` provides three resolution functions for different contexts:
+
+| Function | Signature | Behavior When Missing | Typical Usage |
+| --- | --- | --- | --- |
+| `resolve` | `Typeable a => App a` | Throws `MissingDependency` (`ContainerError`) | Standard controllers and middlewares |
+| `tryResolve` | `Typeable a => App (Maybe a)` | Returns `Nothing` | Optional observability or feature flags |
+| `resolveDepIO` | `Typeable a => Container -> IO a` | Throws `MissingDependency` in `IO` | `useRoutesWith` boot-time route factories |
+
+## Boot-Time Dependency Validation (`requireDependency`)
+
+The classic failure mode of runtime IoC containers is forgetting to wire a service in `AppServiceProvider` and only discovering the bug hours later when a rarely used endpoint receives a request in production.
+
+Ask eliminates this risk completely with declarative boot-time checks. Declare `requireDependency @T` inside `configureApp` for every service your routes depend on:
+
+```haskell
+app :: AskApp
+app = configureApp $ do
+  useAppName "books-api"
+  useDatabase (sqliteFromEnv "books.sqlite3")
+  register appProviders
+  requireDependency @AuthorService
+  requireDependency @BookService
+  requireDependency @AuthService
+  useRoutes apiRoutes
+```
+
+During `withBootedAppWith`, immediately after all `ServiceProvider`s finish executing, Ask runs `validateContainerIO app.requiredDeps container`. If a single dependency is missing, boot throws `MissingDependency "AuthService"`. If multiple dependencies are missing, `validateContainer` collects **all** of them and throws `MissingDependencies ["AuthorService", "AuthService"]` so you can fix every missing registration in a single pass before Warp ever opens a port.
+
+### Zero-Lookup Handlers with `useRoutesWith`
+
+For latency-critical endpoints (or teams that prefer resolving dependencies strictly once at boot time rather than per request), combine `Container` with `useRoutesWith :: (Container -> IO (RouteBuilder Container ())) -> AppBuilder ()`:
+
+```haskell
+fastRoutes :: Container -> IO AppRoutes
+fastRoutes container = do
+  bookSvc <- resolveDepIO @BookService container
+  pure $
+    group "/api/v1" $ do
+      get "/books" (\_req -> liftIO bookSvc.listBooks >>= ok)
+```
+
+With `useRoutesWith`, `resolveDepIO` verifies the dependency at boot time and closes directly over `bookSvc` inside the route handler, eliminating even the tiny `Map TypeRep Dynamic` lookup on the hot request path.
+
+## Overriding Bindings in Integration Tests
+
+Because registering a second `singleton` of the same type replaces the earlier binding, overriding an external dependency (like a payment gateway or email client) in an end-to-end HTTP test takes two lines inside `configureApp` or by appending a test `ServiceProvider` to `app.providers`:
+
+```haskell
+let fakeStripeProvider =
+      (emptyProvider "fake-stripe")
+        { register = singleton mkFakeStripeClient
+        }
+    testApp =
+      app
+        { dbOpener = Just sqliteInMemory
+        , providers = app.providers <> [fakeStripeProvider]
+        }
+```
+
+Because `fakeStripeProvider` runs after `appProviders` (or before dependent services if placed earlier), every handler calling `resolve @StripeClient` transparently receives `mkFakeStripeClient` with zero production code changes.
+
+## Pure Low-Level Container API
+
+When writing custom test harnesses, background daemons, or standalone benchmarks, you can also manipulate `Container` purely:
+
+- `emptyContainer :: Container`: Constructs an empty registry.
+- `registerValue :: Typeable a => a -> Container -> Container`: Purely inserts or replaces a binding.
+- `lookupDep :: Typeable a => Container -> Maybe a`: Purely queries a binding without `IO`.
+- `hasDep :: Typeable a => Container -> Bool`: Returns `True` when a type is registered.
+- `buildContainer :: Container -> ContainerBuilder () -> IO Container`: Executes a `ContainerBuilder` against a seed container.
+- `validateContainer :: [DependencyCheck] -> Container -> Either [Text] ()`: Purely validates a list of `requireDep @T` checks.
+
+## Compile-Time Dependency Injection (`Ask.Core.DI`)
+
+If you are authoring a reusable Haskell library or prefer static compile-time guarantees where GHC itself rejects any missing dependency before code compiles, write your functions against the `Has dep env` typeclass instead of `Container`:
+
+```haskell
+data WorkerEnv = WorkerEnv
+  { workerConfig :: !Config
+  , workerLogger :: !Logger
+  , workerDb     :: !DbHandle
+  }
+
+instance Has Config WorkerEnv   where getDep = (.workerConfig)
+instance Has Logger WorkerEnv   where getDep = (.workerLogger)
+instance Has DbHandle WorkerEnv where getDep = (.workerDb)
+
+syncInventory :: (Has Config env, Has Logger env, Has DbHandle env) => AskM env ()
+syncInventory = do
+  batchSize <- configRequired (getIntOr "SYNC_BATCH_SIZE" 200)
+  logInfoFields "Starting inventory sync" [("batch_size", toJSON batchSize)]
+  inTransaction $ \conn -> do
+    ...
+```
+
+`Ask.Core.DI` exports two ergonomic helpers:
+
+- `inject :: Has dep env => AskM env dep`: Retrieves `dep` from `env` via `asks getDep`.
+- `injectWith :: Has dep env => (dep -> a) -> AskM env a`: Retrieves and projects a field from `dep` in one step.
+
+Because `syncInventory` only requires `(Has Config env, Has Logger env, Has DbHandle env)`, you can execute the exact same function inside `WorkerEnv` (compile-time checked) **and** inside an `AppHandler` running on `Container` (via `Typeable dep => Has dep Container`).
+
+<Callout variant="tip">
+  Continue to [Service Providers](/docs/providers) to see how modular feature slices bundle `ContainerBuilder` bindings and `RouteBuilder` endpoints together cleanly.
+</Callout>

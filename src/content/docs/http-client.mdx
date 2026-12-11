@@ -1,0 +1,682 @@
+---
+title: HTTP Client
+section: Digging Deeper
+description: Make outbound HTTP and HTTPS requests to external REST APIs using shared TLS connection managers and domain-specific Ask Handles.
+---
+import Callout from '../../components/Callout.astro';
+import CodeTabs from '../../components/CodeTabs.astro';
+
+## Introduction
+
+Modern backend applications rarely live in isolation. Whether your API charges credit cards through Stripe, verifies OAuth tokens against GitHub, dispatches transactional webhooks, or queries internal microservices, outbound HTTP requests sit on the critical path of your business logic.
+
+Rather than inventing a proprietary socket wrapper, Ask embraces the Haskell ecosystem's standard, battle-tested HTTP client libraries: `http-client` and `http-client-tls`. Ask pairs those libraries with its own architectural primitives ([Service Providers](/docs/providers), [Handles](/docs/handles), [Configuration](/docs/configuration), structured [Logging](/docs/logging), and typed [Error Handling](/docs/errors)) so outbound integrations remain fast, observable, resilient to upstream outages, and effortless to swap out in tests.
+
+In this chapter, you will learn how to:
+
+- Share a single pooled TLS `Manager` across your entire application at startup.
+- Encapsulate third-party REST APIs behind clean, domain-focused records of functions (`PaymentGatewayHandle`).
+- Configure per-request timeouts so a stalled upstream service never exhausts your inbound server threads.
+- Propagate Bearer credentials, idempotency keys, and `X-Request-Id` correlation headers across service boundaries.
+- Record structured latency logs for every outbound call using Ask's `Logger`.
+- Translate upstream `4xx`, `5xx`, and network transport exceptions into domain types and `502 Bad Gateway` responses.
+- Swap live HTTP clients for deterministic in-memory fakes inside your Hspec test suite.
+
+## Installation & Dependencies
+
+Outbound HTTP client support requires adding `http-client` and `http-client-tls` to the `build-depends` section of your project's `.cabal` file. Because you will also inspect status codes, serialize JSON payloads, and attach case-insensitive headers, make sure `http-types`, `aeson`, `bytestring`, `case-insensitive`, and `text` are listed alongside `ask`:
+
+```ini
+library
+  import:          warnings
+  hs-source-dirs:  src
+  exposed-modules:
+    MyApi.Clients.PaymentGateway
+    MyApi.Providers.AppServiceProvider
+  build-depends:
+    , aeson             >=2.1  && <2.3
+    , ask               >=0.1  && <0.2
+    , base              >=4.18 && <4.22
+    , bytestring        >=0.11 && <0.13
+    , case-insensitive  >=1.2  && <1.3
+    , http-client       >=0.7  && <0.8
+    , http-client-tls   >=0.3  && <0.4
+    , http-types        >=0.12 && <0.13
+    , scientific        >=0.3  && <0.4
+    , text              >=2.0  && <2.2
+```
+
+### Avoiding Module Name Collisions
+
+Both `Ask.Http` and `Network.HTTP.Client` define types named `Request` and `Response`. To keep your modules unambiguous, always import `Network.HTTP.Client`, `Network.HTTP.Client.TLS`, and `Network.HTTP.Types.Status` qualified:
+
+```haskell
+import Ask
+import Network.HTTP.Client qualified as HC
+import Network.HTTP.Client.TLS qualified as TLS
+import Network.HTTP.Types.Status qualified as HTS
+```
+
+With qualified imports, `Request` and `Response` continue to refer to Ask's inbound HTTP types, while `HC.Request`, `HC.Response`, and `HC.Manager` clearly denote outbound client operations.
+
+## Sharing a Single TLS Connection Manager
+
+### Why One Manager Matters
+
+In `http-client`, an `HC.Manager` owns the underlying pool of open TCP sockets and negotiated TLS sessions. Creating a new `HC.Manager` inside a controller or per-request helper is a severe performance anti-pattern:
+
+1. **Repeated TLS Handshakes**: Every request pays the full multi-round-trip cost of DNS resolution, TCP `SYN`/`ACK`, and TLS 1.3 certificate verification instead of reusing warm `Keep-Alive` sockets.
+2. **Socket Descriptor Exhaustion**: Under bursty concurrency, abandoned per-request managers leave thousands of ephemeral ports in `TIME_WAIT` and can trigger `EMFILE` (too many open files) errors at the operating system level.
+
+Instead, you should create **one** `HC.Manager` when your application boots and register it as a singleton in Ask's [Service Container](/docs/container). `HC.Manager` is completely thread-safe and designed to be shared concurrently across thousands of GHC green threads.
+
+### Registering the Manager in ContainerBuilder
+
+Inside your application's root service provider (or a dedicated `HttpClientServiceProvider`), construct the TLS manager once using `liftIO TLS.newTlsManager` (or `TLS.newTlsManagerWith` for custom pool sizing) and bind it with `singleton`:
+
+```haskell
+module MyApi.Providers.HttpClientProvider
+  ( httpClientProvider
+  ) where
+
+import Ask
+import Network.HTTP.Client qualified as HC
+import Network.HTTP.Client.TLS qualified as TLS
+
+httpClientProvider :: ServiceProvider
+httpClientProvider =
+  (emptyProvider "http-client")
+    { register = do
+        cfg <- resolveIn @Config
+        let timeoutSecs = case getIntOr "HTTP_CLIENT_TIMEOUT_SECONDS" 10 cfg of
+              Right s -> max 1 s
+              Left _  -> 10
+            settings =
+              TLS.tlsManagerSettings
+                { HC.managerConnCount = 32
+                , HC.managerIdleConnectionCount = 128
+                , HC.managerResponseTimeout =
+                    HC.responseTimeoutMicro (timeoutSecs * 1_000_000)
+                }
+        manager <- liftIO (TLS.newTlsManagerWith settings)
+        singleton manager
+    }
+```
+
+ Let's examine the three `ManagerSettings` knobs configured above:
+
+- `HC.managerConnCount`: Maximum idle keep-alive sockets retained *per target host* (for example, `api.stripe.com:443`). Raising this from the default of `10` to `32` prevents connection thrashing when your API sends parallel bursts to a single payment or identity provider.
+- `HC.managerIdleConnectionCount`: Total idle sockets retained across *all* hosts combined.
+- `HC.managerResponseTimeout`: Default maximum time (in microseconds) to wait for upstream response headers and body chunks when an individual request does not specify its own timeout override.
+
+Once `httpClientProvider` is registered before your domain providers in `configureApp`, every outbound client provider can pull the shared pool during startup with `resolveIn @HC.Manager`:
+
+```haskell
+app :: AskApp
+app = configureApp $ do
+  useAppName "BillingApi"
+  registerProviders
+    [ httpClientProvider
+    , billingServiceProvider
+    ]
+  requireDependency @HC.Manager
+  useRoutes apiRoutes
+```
+
+<Callout variant="tip">
+  Adding `requireDependency @HC.Manager` to `configureApp` instructs Ask to verify during boot that your HTTP connection pool was registered before Warp starts accepting traffic.
+</Callout>
+
+## Wrapping External APIs in Domain Handles
+
+### Designing a Domain-Focused Handle
+
+Controllers and domain services should never build raw URL strings, inspect `HC.Response BSL.ByteString` payloads, or parse third-party JSON envelopes directly. Scattering raw `HC.httpLbs` calls across controllers couples your business logic to external wire formats and makes unit testing painful.
+
+Instead, wrap each external service in an Ask [Handle](/docs/handles): a plain Haskell record of functions expressed entirely in your domain's vocabulary. Consider a billing integration backed by an external payment processor such as Stripe:
+
+```haskell
+module MyApi.Clients.PaymentGateway
+  ( ChargeRequest (..)
+  , ChargeReceipt (..)
+  , PaymentError (..)
+  , PaymentGatewayHandle (..)
+  , mkStripePaymentGateway
+  ) where
+
+import Ask
+import Control.Exception (try)
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), object, withObject, (.:), (.:?), (.=))
+import Data.Aeson qualified as Aeson
+import Data.ByteString.Char8 qualified as BS8
+import Data.Scientific (scientific)
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Generics (Generic)
+import Network.HTTP.Client qualified as HC
+import Network.HTTP.Types.Status qualified as HTS
+
+data ChargeRequest = ChargeRequest
+  { amountCents :: !Int
+  , currency :: !Text
+  , customerToken :: !Text
+  , idempotencyKey :: !Text
+  , requestId :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show, Generic)
+
+data ChargeReceipt = ChargeReceipt
+  { chargeId :: !Text
+  , status :: !Text
+  , amountCents :: !Int
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (ToJSON)
+
+instance FromJSON ChargeReceipt where
+  parseJSON = withObject "ChargeReceipt" $ \o ->
+    ChargeReceipt
+      <$> o .: "id"
+      <*> o .: "status"
+      <*> o .: "amount"
+
+data PaymentError
+  = CardDeclined !Text
+  | InvalidPaymentRequest !Text
+  | UpstreamRateLimited !(Maybe Int)
+  | GatewayTimeout
+  | GatewayUnavailable !Text
+  deriving stock (Eq, Show)
+
+data PaymentGatewayHandle = PaymentGatewayHandle
+  { createCharge :: ChargeRequest -> IO (Either PaymentError ChargeReceipt)
+  , getCharge :: Text -> Maybe Text -> IO (Either PaymentError (Maybe ChargeReceipt))
+  }
+```
+
+Notice what is *absent* from `PaymentGatewayHandle`: there is no mention of `HC.Manager`, URLs, API keys, or HTTP status codes. Downstream services only see `ChargeRequest`, `ChargeReceipt`, and `PaymentError`.
+
+### Implementing the Live HTTP Handle
+
+Now let's implement `mkStripePaymentGateway`, which closes over the shared `HC.Manager`, Ask's `Logger`, the base URL, and the secret API key loaded from `Config`:
+
+```haskell
+data StripeConfig = StripeConfig
+  { baseUrl :: !Text
+  , apiKey :: !Text
+  , timeoutMicros :: !Int
+  }
+  deriving stock (Eq, Show)
+
+newtype StripeErrorEnvelope = StripeErrorEnvelope
+  { errorMessage :: Text
+  }
+
+instance FromJSON StripeErrorEnvelope where
+  parseJSON = withObject "StripeErrorEnvelope" $ \root -> do
+    errObj <- root .: "error"
+    msg <- withObject "error" (\e -> e .:? "message") errObj
+    pure (StripeErrorEnvelope (maybe "Payment rejected by gateway" id msg))
+
+mkStripePaymentGateway ::
+  HC.Manager ->
+  Logger ->
+  StripeConfig ->
+  PaymentGatewayHandle
+mkStripePaymentGateway manager logger cfg =
+  PaymentGatewayHandle
+    { createCharge = executeCreateCharge
+    , getCharge = executeGetCharge
+    }
+  where
+    baseEndpoint :: String
+    baseEndpoint = T.unpack (T.dropWhileEnd (== '/') cfg.baseUrl)
+
+    executeCreateCharge :: ChargeRequest -> IO (Either PaymentError ChargeReceipt)
+    executeCreateCharge req = do
+      initReq <- HC.parseRequest (baseEndpoint <> "/v1/charges")
+      let payload =
+            Aeson.encode $
+              object
+                [ "amount" .= req.amountCents
+                , "currency" .= req.currency
+                , "source" .= req.customerToken
+                ]
+          corrHeaders = case req.requestId of
+            Nothing  -> []
+            Just rid -> [("X-Request-Id", TE.encodeUtf8 rid)]
+          httpReq =
+            initReq
+              { HC.method = "POST"
+              , HC.requestBody = HC.RequestBodyLBS payload
+              , HC.responseTimeout = HC.responseTimeoutMicro cfg.timeoutMicros
+              , HC.requestHeaders =
+                  [ ("Authorization", "Bearer " <> TE.encodeUtf8 cfg.apiKey)
+                  , ("Content-Type", "application/json; charset=utf-8")
+                  , ("Accept", "application/json")
+                  , ("Idempotency-Key", TE.encodeUtf8 req.idempotencyKey)
+                  , ("User-Agent", "AskFramework/0.1.0.0")
+                  ]
+                    <> corrHeaders
+              }
+      performLoggedRequest "POST" "/v1/charges" req.requestId httpReq $ \code res ->
+        case code of
+          200 -> decodeReceipt res
+          201 -> decodeReceipt res
+          402 -> Left (CardDeclined (extractUpstreamMessage res))
+          400 -> Left (InvalidPaymentRequest (extractUpstreamMessage res))
+          429 -> Left (UpstreamRateLimited (parseRetryAfter res))
+          _   -> Left (GatewayUnavailable ("Upstream returned HTTP " <> T.pack (show code)))
+
+    executeGetCharge :: Text -> Maybe Text -> IO (Either PaymentError (Maybe ChargeReceipt))
+    executeGetCharge cid mReqId = do
+      let pathSuffix = "/v1/charges/" <> T.unpack cid
+      initReq <- HC.parseRequest (baseEndpoint <> pathSuffix)
+      let corrHeaders = maybe [] (\rid -> [("X-Request-Id", TE.encodeUtf8 rid)]) mReqId
+          httpReq =
+            initReq
+              { HC.method = "GET"
+              , HC.responseTimeout = HC.responseTimeoutMicro cfg.timeoutMicros
+              , HC.requestHeaders =
+                  [ ("Authorization", "Bearer " <> TE.encodeUtf8 cfg.apiKey)
+                  , ("Accept", "application/json")
+                  , ("User-Agent", "AskFramework/0.1.0.0")
+                  ]
+                    <> corrHeaders
+              }
+      performLoggedRequest "GET" (T.pack pathSuffix) mReqId httpReq $ \code res ->
+        case code of
+          200 -> Just <$> decodeReceipt res
+          404 -> Right Nothing
+          429 -> Left (UpstreamRateLimited (parseRetryAfter res))
+          _   -> Left (GatewayUnavailable ("Upstream returned HTTP " <> T.pack (show code)))
+
+    decodeReceipt res =
+      case Aeson.eitherDecode (HC.responseBody res) of
+        Left err      -> Left (GatewayUnavailable ("Malformed upstream JSON: " <> T.pack err))
+        Right receipt -> Right receipt
+
+    extractUpstreamMessage res =
+      case Aeson.decode @StripeErrorEnvelope (HC.responseBody res) of
+        Just env -> env.errorMessage
+        Nothing  -> "Upstream payment request failed"
+
+    parseRetryAfter res =
+      case lookup "Retry-After" (HC.responseHeaders res) of
+        Nothing  -> Nothing
+        Just raw -> case BS8.readInt raw of
+          Just (secs, _) -> Just secs
+          Nothing        -> Nothing
+
+    performLoggedRequest verb endpoint mReqId httpReq onResponse = do
+      startNs <- getMonotonicTimeNSec
+      outcome <- try @HC.HttpException (HC.httpLbs httpReq manager)
+      endNs <- getMonotonicTimeNSec
+      let durMs = Number (scientific (fromIntegral ((endNs - startNs) `div` 10_000)) (-2))
+          corrField = maybe [] (\rid -> [("request_id", String rid)]) mReqId
+      case outcome of
+        Left ex -> do
+          let mappedErr = classifyHttpException ex
+          writeLog
+            logger
+            Error
+            "Outbound HTTP transport error"
+            ( [ ("upstream", String "stripe")
+              , ("method", String verb)
+              , ("endpoint", String endpoint)
+              , ("duration_ms", durMs)
+              , ("error", String (T.pack (show ex)))
+              ]
+                <> corrField
+            )
+          pure (Left mappedErr)
+        Right res -> do
+          let code = HTS.statusCode (HC.responseStatus res)
+              lvl  = if code >= 500 then Warn else Info
+          writeLog
+            logger
+            lvl
+            "Outbound HTTP call"
+            ( [ ("upstream", String "stripe")
+              , ("method", String verb)
+              , ("endpoint", String endpoint)
+              , ("status", Number (fromIntegral code))
+              , ("duration_ms", durMs)
+              ]
+                <> corrField
+            )
+          pure (onResponse code res)
+
+    classifyHttpException :: HC.HttpException -> PaymentError
+    classifyHttpException ex = case ex of
+      HC.HttpExceptionRequest _ HC.ResponseTimeout ->
+        GatewayTimeout
+      HC.HttpExceptionRequest _ (HC.ConnectionTimeout) ->
+        GatewayTimeout
+      other ->
+        GatewayUnavailable (T.pack (show other))
+```
+
+### Wiring the Handle in a Service Provider
+
+Next, register `PaymentGatewayHandle` inside a `ServiceProvider` that reads required secrets from `Config` at boot time so missing environment variables fail fast before the server starts:
+
+```haskell
+billingServiceProvider :: ServiceProvider
+billingServiceProvider =
+  (emptyProvider "billing")
+    { register = do
+        cfg     <- resolveIn @Config
+        manager <- resolveIn @HC.Manager
+        logger  <- resolveIn @Logger
+        apiKey  <- case getText "STRIPE_API_KEY" cfg of
+          Left err  -> liftIO (throwIO err)
+          Right key -> pure key
+        timeoutSecs <- case getIntOr "STRIPE_TIMEOUT_SECONDS" 5 cfg of
+          Left err   -> liftIO (throwIO err)
+          Right secs -> pure (max 1 secs)
+        let stripeCfg =
+              StripeConfig
+                { baseUrl = getTextOr "STRIPE_BASE_URL" "https://api.stripe.com" cfg
+                , apiKey = apiKey
+                , timeoutMicros = timeoutSecs * 1_000_000
+                }
+        singleton (mkStripePaymentGateway manager logger stripeCfg)
+    }
+```
+
+## Configuring Timeouts & Resilience
+
+### Per-Request Timeouts
+
+By default, `Ask.Http.Server` configures Warp with a 30-second inbound request timeout (`defaultServerConfig.requestTimeoutSeconds = 30`). If your handler calls an external service with a 60-second client timeout, Warp may terminate the inbound client connection long before your outbound call aborts, wasting worker resources.
+
+Always set outbound timeouts **strictly shorter** than your inbound server timeout using `HC.responseTimeoutMicro`:
+
+```haskell
+-- 3.5 seconds (3,500,000 microseconds) for latency-sensitive API calls
+fastReq :: HC.Request -> HC.Request
+fastReq req = req { HC.responseTimeout = HC.responseTimeoutMicro 3_500_000 }
+
+-- 20 seconds for slow report generation or batch webhook endpoints
+batchReq :: HC.Request -> HC.Request
+batchReq req = req { HC.responseTimeout = HC.responseTimeoutMicro 20_000_000 }
+```
+
+<Callout variant="warning">
+  Avoid `HC.responseTimeoutNone` on synchronous request handlers. Reserve unbounded timeouts strictly for background workers or dedicated streaming consumers managed outside the request-response cycle.
+</Callout>
+
+### Catching Network Exceptions Safely
+
+Notice that `mkStripePaymentGateway` catches `try @HC.HttpException` specifically rather than `try @SomeException`. In GHC, asynchronous exceptions (`SomeAsyncException`, such as thread cancellation when Warp times out an abandoned client connection) must **never** be swallowed and converted into ordinary `Left` domain values. Catching the concrete `HC.HttpException` type guarantees:
+
+- DNS failures, refused sockets, TLS certificate errors, and `ResponseTimeout` events are cleanly captured as `PaymentError` values.
+- Asynchronous runtime signals propagate immediately without hanging worker threads.
+- By default in modern `http-client` (`>= 0.5`), `HC.parseRequest` does **not** throw exceptions on `4xx` or `5xx` HTTP status codes (unlike the older `parseUrlThrow` helper), allowing you to pattern-match cleanly on `HTS.statusCode (HC.responseStatus res)`.
+
+## Propagating Headers, Auth & Correlation IDs
+
+### Bearer Tokens & Idempotency Keys
+
+When calling external APIs or internal Ask microservices, set authentication and metadata headers explicitly on `HC.requestHeaders`:
+
+- **Bearer Authentication**: Format the header value as `"Bearer " <> TE.encodeUtf8 token`. Never log the `Authorization` header value in your `Logger` fields.
+- **Idempotency Keys**: For mutating `POST` operations (charges, emails, order creation), forward a deterministic `Idempotency-Key` header (such as an order UUID) so retrying a timed-out network call never double-charges a customer.
+
+### Forwarding X-Request-Id Across Microservices
+
+When an incoming request enters your Ask API, an outer middleware typically assigns or reads an `X-Request-Id` header and stores it in [Request Context](/docs/context) via `withAttribute`. Forwarding that correlation ID to outbound `HC.Request` calls allows you to trace a single user interaction across every microservice log stream:
+
+```haskell
+newtype RequestId = RequestId Text
+  deriving stock (Eq, Show)
+
+extractCorrelationId :: Request -> Maybe Text
+extractCorrelationId req =
+  case attribute @RequestId req of
+    Just (RequestId rid) -> Just rid
+    Nothing              -> header "X-Request-Id" req
+```
+
+Pass `extractCorrelationId req` into your Handle method (`ChargeRequest { ..., requestId = extractCorrelationId req }`) so both your outbound `Logger` entry and the upstream microservice record the exact same `request_id`.
+
+## Logging Outbound Latency
+
+Measuring monotonic duration around every external call gives you immediate visibility when an upstream dependency degrades. Follow the same pattern used by Ask's built-in `requestLoggerMiddleware`:
+
+1. Sample `getMonotonicTimeNSec` from `GHC.Clock` before and after `HC.httpLbs`. Unlike wall-clock `getCurrentTime`, the monotonic clock never jumps backward during NTP adjustments.
+2. Convert elapsed nanoseconds to milliseconds with two decimal places using `Data.Scientific.scientific`:
+   ```haskell
+   durationMs :: Word64 -> Word64 -> Value
+   durationMs startNs endNs =
+     Number (scientific (fromIntegral ((endNs - startNs) `div` 10_000)) (-2))
+   ```
+3. Emit structured fields (`upstream`, `method`, `endpoint`, `status`, `duration_ms`, `request_id`) through `writeLog logger Info` (or `Warn` / `Error` for `5xx` responses and transport exceptions). When `LOG_FORMAT=json` is active in production, log aggregators can chart p95 and p99 latency per upstream vendor automatically.
+
+## Translating Upstream Errors to HTTP Responses
+
+An upstream failure does not always mean your API should return `500 Internal Server Error`. Distinguish between business rejections, upstream outages, and timeouts by mapping your domain `PaymentError` cleanly to Ask's `HttpError` constructors inside your controller or service layer:
+
+```haskell
+module MyApi.Controllers.CheckoutController
+  ( checkoutStore
+  ) where
+
+import Ask
+import Data.Aeson (FromJSON, object, (.=))
+import Data.Text (Text)
+import GHC.Generics (Generic)
+import MyApi.Clients.PaymentGateway
+
+data CheckoutInput = CheckoutInput
+  { amountCents :: !Int
+  , currency :: !Text
+  , customerToken :: !Text
+  , orderId :: !Text
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+validateCheckout :: CheckoutInput -> Validation ValidationErrors CheckoutInput
+validateCheckout raw =
+  CheckoutInput
+    <$> field "amountCents" [minValue 50] raw.amountCents
+    <*> field "currency" [notBlank] raw.currency
+    <*> field "customerToken" [notBlank] raw.customerToken
+    <*> field "orderId" [notBlank] raw.orderId
+
+paymentErrorToHttp :: PaymentError -> HttpError
+paymentErrorToHttp err = case err of
+  CardDeclined reason ->
+    mkHttpError
+      422
+      "PAYMENT_DECLINED"
+      reason
+      (Just (object ["payment" .= [reason]]))
+  InvalidPaymentRequest reason ->
+    mkHttpError 400 "BAD_PAYMENT_REQUEST" reason Nothing
+  UpstreamRateLimited mRetry ->
+    mkHttpError
+      503
+      "SERVICE_UNAVAILABLE"
+      "Payment processor is temporarily busy; please retry shortly"
+      (fmap (\s -> object ["retry_after_seconds" .= s]) mRetry)
+  GatewayTimeout ->
+    mkHttpError
+      504
+      "GATEWAY_TIMEOUT"
+      "Upstream payment gateway timed out"
+      Nothing
+  GatewayUnavailable _ ->
+    mkHttpError
+      502
+      "BAD_GATEWAY"
+      "Upstream payment gateway is currently unavailable"
+      Nothing
+
+checkoutStore :: AppHandler
+checkoutStore req = do
+  input   <- validatedJsonBody validateCheckout req
+  gateway <- resolve @PaymentGatewayHandle
+  let chargeReq =
+        ChargeRequest
+          { amountCents = input.amountCents
+          , currency = input.currency
+          , customerToken = input.customerToken
+          , idempotencyKey = "order-" <> input.orderId
+          , requestId = header "X-Request-Id" req
+          }
+  result <- liftIO (gateway.createCharge chargeReq)
+  receipt <- eitherAbort paymentErrorToHttp result
+  created receipt
+```
+
+Look how clean `checkoutStore` is:
+
+- Input validation runs first via `validatedJsonBody`, returning `422 UNPROCESSABLE_ENTITY` before any network call is attempted.
+- Upstream `500` or DNS errors map to `502 BAD_GATEWAY` without leaking internal vendor diagnostics or API URLs to end users.
+- Upstream timeouts map to `504 GATEWAY_TIMEOUT`.
+- `eitherAbort` from `Ask.Core.Error` unwraps `Right receipt` or immediately aborts with the mapped `HttpError`, which Ask renders as a standard JSON error response (complete with CORS headers).
+
+## Testing with Deterministic Fake Handles
+
+Because `CheckoutController` resolves `PaymentGatewayHandle` from the container rather than calling `HC.httpLbs` directly, your Hspec tests never need to touch the internet, mock global sockets, or spin up local stub HTTP servers. You can write an in-memory fake backed by an `IORef` in a handful of lines:
+
+<CodeTabs tabs={['Fake Handle', 'Hspec Integration Test']}>
+  <div>
+```haskell
+module MyApi.Testing.FakePaymentGateway
+  ( mkFakePaymentGateway
+  , mkFailingPaymentGateway
+  ) where
+
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.Map.Strict qualified as Map
+import Data.Text qualified as T
+import MyApi.Clients.PaymentGateway
+
+mkFakePaymentGateway :: IO (PaymentGatewayHandle, IO [ChargeRequest])
+mkFakePaymentGateway = do
+  callsRef   <- newIORef []
+  receiptsRef <- newIORef Map.empty
+  let handle =
+        PaymentGatewayHandle
+          { createCharge = \req -> do
+              idx <- atomicModifyIORef' callsRef $ \prev ->
+                let next = req : prev
+                 in (next, length next)
+              let cid = "ch_fake_" <> T.pack (show idx)
+                  receipt =
+                    ChargeReceipt
+                      { chargeId = cid
+                      , status = "succeeded"
+                      , amountCents = req.amountCents
+                      }
+              atomicModifyIORef' receiptsRef (\m -> (Map.insert cid receipt m, ()))
+              pure (Right receipt)
+          , getCharge = \cid _ ->
+              Right . Map.lookup cid <$> readIORef receiptsRef
+          }
+      readCalls = reverse <$> readIORef callsRef
+  pure (handle, readCalls)
+
+mkFailingPaymentGateway :: PaymentError -> PaymentGatewayHandle
+mkFailingPaymentGateway err =
+  PaymentGatewayHandle
+    { createCharge = \_ -> pure (Left err)
+    , getCharge = \_ _ -> pure (Left err)
+    }
+```
+  </div>
+  <div>
+```haskell
+module MyApi.CheckoutSpec (spec) where
+
+import Ask
+import Data.Aeson (Value, decode, encode, object, (.=))
+import MyApi.Clients.PaymentGateway
+import MyApi.Controllers.CheckoutController (checkoutStore)
+import MyApi.Testing.FakePaymentGateway (mkFailingPaymentGateway, mkFakePaymentGateway)
+import Network.HTTP.Types qualified as HT
+import Network.Wai qualified as Wai
+import Network.Wai.Test (SRequest (..), SResponse (..), defaultRequest, runSession, setPath, srequest)
+import Test.Hspec (Spec, describe, it, shouldBe)
+
+mkTestApp :: PaymentGatewayHandle -> AskApp
+mkTestApp gateway = configureApp $ do
+  disableAutoMigrations
+  register (singleton gateway)
+  useRoutes $ group "/api/v1" $ do
+    post "/checkout" checkoutStore
+
+spec :: Spec
+spec = describe "POST /api/v1/checkout" $ do
+  it "creates a charge and forwards X-Request-Id to PaymentGatewayHandle" $ do
+    (fakeGateway, getCalls) <- mkFakePaymentGateway
+    (logger, _) <- mkMemoryLogger Debug
+    withBootedAppWith (mkTestApp fakeGateway) emptyConfig logger $ \booted -> do
+      let req =
+            (setPath defaultRequest "/api/v1/checkout")
+              { Wai.requestMethod = "POST"
+              , Wai.requestHeaders =
+                  [ ("Content-Type", "application/json")
+                  , ("X-Request-Id", "req-abc-123")
+                  ]
+              }
+          body =
+            encode $
+              object
+                [ "amountCents" .= (2500 :: Int)
+                , "currency" .= ("usd" :: String)
+                , "customerToken" .= ("tok_visa" :: String)
+                , "orderId" .= ("ord_99" :: String)
+                ]
+      runSession
+        ( do
+            res <- srequest (SRequest req body)
+            liftIO $ HT.statusCode (simpleStatus res) `shouldBe` 201
+        )
+        booted.waiApp
+
+      calls <- getCalls
+      length calls `shouldBe` 1
+      (head calls).idempotencyKey `shouldBe` "order-ord_99"
+      (head calls).requestId `shouldBe` Just "req-abc-123"
+
+  it "translates upstream outages into HTTP 502 BAD_GATEWAY" $ do
+    let deadGateway = mkFailingPaymentGateway (GatewayUnavailable "connection refused")
+    (logger, _) <- mkMemoryLogger Debug
+    withBootedAppWith (mkTestApp deadGateway) emptyConfig logger $ \booted -> do
+      let req = (setPath defaultRequest "/api/v1/checkout") { Wai.requestMethod = "POST" }
+          body =
+            encode $
+              object
+                [ "amountCents" .= (2500 :: Int)
+                , "currency" .= ("usd" :: String)
+                , "customerToken" .= ("tok_visa" :: String)
+                , "orderId" .= ("ord_100" :: String)
+                ]
+      runSession
+        ( do
+            res <- srequest (SRequest req body)
+            liftIO $ HT.statusCode (simpleStatus res) `shouldBe` 502
+            liftIO $
+              decode @Value (simpleBody res)
+                `shouldBe` Just
+                  ( object
+                      [ "status" .= (502 :: Int)
+                      , "code" .= ("BAD_GATEWAY" :: String)
+                      , "message" .= ("Upstream payment gateway is currently unavailable" :: String)
+                      ]
+                  )
+        )
+        booted.waiApp
+```
+  </div>
+</CodeTabs>
+
+For deeper strategies on organizing domain contracts and test doubles across larger applications, continue to [Mocking & Fakes](/docs/mocking) and [Handles & Domain Layer](/docs/handles).

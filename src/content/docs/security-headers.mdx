@@ -1,0 +1,172 @@
+---
+title: Security Headers & CORS
+section: Security
+description: Harden HTTP APIs and browser clients with Ask's securityHeadersMiddleware, HSTS, Content-Security-Policy strategies, and error-preserving CORS middleware.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Modern HTTP APIs rarely live in isolation. Browsers calling your backend from a separate frontend domain (for example `https://app.example.com` calling `https://api.example.com`), embedded Swagger UI pages, and file download endpoints all interact with browser security policies.
+
+Ask ships with two battle-tested middlewares across `Ask.Http.Security` and `Ask.Http.Middleware`:
+
+- **`securityHeadersMiddleware`**: Attaches defensive browser hardening headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `X-XSS-Protection`, and optional `Strict-Transport-Security`) without clobbering route-specific overrides.
+- **`corsMiddleware`**: Implements full Fetch-compliant Cross-Origin Resource Sharing including `OPTIONS` preflight short-circuiting, dynamic `Origin` allowlisting with `Vary: Origin`, credential safety checks, and error-preserving CORS headers on `4xx` and `5xx` responses.
+
+## HTTP Security Headers (`securityHeadersMiddleware`)
+
+`securityHeadersMiddleware :: SecurityHeadersConfig -> Middleware env` runs downstream handlers and attaches every configured header that is not already present on the response.
+
+### Default Configuration (`defaultSecurityHeadersConfig`)
+
+```haskell
+defaultSecurityHeadersConfig :: SecurityHeadersConfig
+defaultSecurityHeadersConfig =
+  SecurityHeadersConfig
+    { xContentTypeOptions     = Just "nosniff"
+    , xFrameOptions           = Just "DENY"
+    , referrerPolicy          = Just "no-referrer"
+    , xXssProtection          = Just "0"
+    , strictTransportSecurity = Nothing
+    }
+```
+
+Understanding why Ask chooses each default helps you customize them responsibly:
+
+- **`X-Content-Type-Options: nosniff`**: Instructs browsers never to MIME-sniff a response body into a different content type. Even if an attacker uploads HTML bytes stored behind a JSON or binary endpoint, browsers refuse to execute them as a document or script.
+- **`X-Frame-Options: DENY`**: Prevents any HTML endpoint (such as Swagger UI or an OAuth callback page) from being embedded inside an `<iframe>`, neutralizing clickjacking attacks.
+- **`Referrer-Policy: no-referrer`**: Ensures browsers never leak sensitive URL paths, resource IDs, or query tokens in the `Referer` header when navigating away from links served by your API.
+- **`X-XSS-Protection: 0`**: Follows current OWASP guidance by disabling legacy heuristic XSS filters in older browsers, which could themselves introduce selective script-blocking vulnerabilities.
+- **`Strict-Transport-Security: Nothing`**: Left disabled by default so local `http://localhost:3000` development does not poison your browser's HSTS cache.
+
+### Enabling HSTS and Production Hardening
+
+When deploying behind HTTPS (Nginx, Caddy, Envoy, or a cloud load balancer), enable `strictTransportSecurity` and add `securityHeadersMiddleware` to your global middleware stack:
+
+```haskell
+prodSecurityHeaders :: SecurityHeadersConfig
+prodSecurityHeaders =
+  defaultSecurityHeadersConfig
+    { strictTransportSecurity = Just "max-age=63072000; includeSubDomains; preload"
+    }
+
+app :: AskApp
+app = configureApp $ do
+  useMiddlewares
+    [ corsMiddleware prodCorsConfig
+    , securityHeadersMiddleware prodSecurityHeaders
+    , requestLoggerMiddleware
+    ]
+  ...
+```
+
+<Callout variant="warning">
+  Only add `includeSubDomains` and `preload` to `Strict-Transport-Security` once you are certain every subdomain under your apex domain serves valid HTTPS certificates. Start with `"max-age=300"` during initial rollout, verify HTTPS everywhere, and then raise `max-age` to `63072000` (2 years).
+</Callout>
+
+### Per-Route Overrides and Adding Custom Headers (`CSP`)
+
+Because `securityHeadersMiddleware` uses `withHeaderIfMissing` internally, any individual controller can override a header (for example relaxing `X-Frame-Options` on an intentionally embeddable widget) and `securityHeadersMiddleware` will preserve the controller's value.
+
+If your API serves HTML or Swagger UI and you also want a `Content-Security-Policy` or `Permissions-Policy` header, compose a tiny 4-line middleware right next to `securityHeadersMiddleware`:
+
+```haskell
+apiCspMiddleware :: AppMiddleware
+apiCspMiddleware next req = do
+  res <- next req
+  pure
+    ( withHeader "Content-Security-Policy" "default-src 'none'; frame-ancestors 'none'"
+        . withHeader "Permissions-Policy" "geolocation=(), microphone=(), camera=()"
+        $ res
+    )
+```
+
+For JSON-only endpoints, `default-src 'none'; frame-ancestors 'none'` is the strongest possible CSP policy because JSON responses never legitimately execute scripts or load sub-resources.
+
+## Cross-Origin Resource Sharing (`corsMiddleware`)
+
+Every `AskApp` includes `corsMiddleware defaultCorsConfig` at the very front of `defaultMiddlewares` so SPAs running on `http://localhost:5173` or `http://localhost:3000` can call your Ask API immediately during development.
+
+### Default Development Configuration
+
+```haskell
+defaultCorsConfig :: CorsConfig
+defaultCorsConfig =
+  CorsConfig
+    { allowedOrigins   = ["*"]
+    , allowedMethods   = [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+    , allowedHeaders   = ["Content-Type", "Authorization"]
+    , maxAgeSeconds    = Just 600
+    , allowCredentials = False
+    , exposedHeaders   = []
+    }
+```
+
+### Production CORS Configuration
+
+In production, always replace the wildcard `"*"` with an explicit list of trusted frontend origins, especially when clients send `Authorization` tokens or cookies (`allowCredentials = True`):
+
+```haskell
+prodCorsConfig :: CorsConfig
+prodCorsConfig =
+  defaultCorsConfig
+    { allowedOrigins   = ["https://app.example.com", "https://admin.example.com"]
+    , allowedMethods   = [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+    , allowedHeaders   = ["Content-Type", "Authorization", "X-Request-Id", "Idempotency-Key"]
+    , allowCredentials = True
+    , exposedHeaders   = ["X-RateLimit-Limit", "X-RateLimit-Remaining", "Retry-After", "X-Request-Id"]
+    , maxAgeSeconds    = Just 3600
+    }
+```
+
+You can also load `CORS_ALLOWED_ORIGINS` dynamically from `Config` (for example as a comma-separated environment variable) inside `App.hs` or a `ContainerBuilder` helper when deploying the same binary across staging and production clusters.
+
+### Fetch Spec Edge Cases Handled Automatically
+
+`corsMiddleware` handles four subtle browser behaviors that frequently trip up hand-rolled CORS code:
+
+#### 1. Preflight Request Short-Circuiting
+
+Browsers send a preflight `OPTIONS` request whenever a cross-origin request uses non-simple methods (`PUT`, `PATCH`, `DELETE`), JSON `Content-Type`, or custom headers like `Authorization`.
+
+`corsMiddleware` identifies a preflight request when `req.method == OPTIONS` **and** both `Origin` and `Access-Control-Request-Method` headers are present. When matched, it responds immediately with `204 No Content`, `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers`, and `Access-Control-Max-Age` without invoking downstream logging, rate limiters, or JWT verification.
+
+#### 2. Dynamic Origin Reflection and `Vary: Origin`
+
+When `allowedOrigins` contains explicit origins (not `"*"`), Ask compares the incoming `Origin` header for an exact case-sensitive match against your allowlist:
+
+- If matched, Ask echoes that exact origin in `Access-Control-Allow-Origin` and automatically appends `Vary: Origin` so CDNs and reverse-proxy caches never serve a response cached for `https://app.example.com` to `https://admin.example.com`.
+- If the incoming `Origin` is not in `allowedOrigins`, Ask omits `Access-Control-Allow-Origin` completely so the browser blocks the cross-origin read.
+
+#### 3. Credential Safety Enforcement
+
+The browser Fetch specification forbids combining `Access-Control-Allow-Credentials: true` with `Access-Control-Allow-Origin: *`. Ask enforces this rule automatically: even if `allowCredentials = True` is set alongside `allowedOrigins = ["*"]`, Ask will **not** emit `Access-Control-Allow-Credentials: true` for wildcard origins.
+
+#### 4. Preserving CORS Headers on `4xx` and `5xx` Error Responses
+
+One of the hardest frontend bugs to diagnose occurs when an API returns `401 Unauthorized`, `422 Unprocessable Entity`, or `500 Internal Server Error` without CORS headers, causing the browser to swallow the JSON error payload and report an opaque network error.
+
+Ask prevents this by design: `toWaiApplicationWith` stores the active `ExceptionHandler` in `RequestAttributes`, and `corsMiddleware` wraps downstream execution in `try @SomeException`. Synchronous exceptions are converted into their structured JSON `Response` inside `corsMiddleware` and stamped with full CORS headers before leaving the server, while asynchronous exceptions (`SomeAsyncException`) are rethrown immediately.
+
+### Exposing Custom Response Headers (`exposedHeaders`)
+
+By default, browsers only allow frontend JavaScript (`fetch` / `axios`) to read a small set of CORS-safelisted response headers (`Cache-Control`, `Content-Language`, `Content-Type`, `Expires`, `Last-Modified`, `Pragma`). If your frontend reads `X-RateLimit-Remaining`, `Retry-After`, `X-Request-Id`, or `Content-Disposition` (for file download filenames), include them in `exposedHeaders` so Ask emits `Access-Control-Expose-Headers`.
+
+## Verifying Headers with `curl`
+
+Test preflight and standard CORS headers quickly from the command line:
+
+```sh
+# Test CORS preflight OPTIONS
+curl -i -X OPTIONS http://localhost:3000/api/v1/books \
+  -H "Origin: https://app.example.com" \
+  -H "Access-Control-Request-Method: POST" \
+  -H "Access-Control-Request-Headers: Content-Type, Authorization"
+
+# Test security headers and CORS on a 401 error response
+curl -i http://localhost:3000/api/v1/account/me \
+  -H "Origin: https://app.example.com"
+```
+
+Confirm that both responses carry `Access-Control-Allow-Origin: https://app.example.com`, `Vary: Origin`, and `X-Content-Type-Options: nosniff`.

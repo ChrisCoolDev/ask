@@ -1,0 +1,185 @@
+---
+title: Migrations
+section: Database
+description: Evolve SQLite and PostgreSQL schemas reproducibly with versioned .sql migrations, Up and Down sections, automatic boot execution, PostgreSQL advisory locks, zero-downtime patterns, and rollbacks.
+---
+import Callout from '../../components/Callout.astro';
+import CodeTabs from '../../components/CodeTabs.astro';
+
+## Introduction
+
+Database migrations act as version control for your relational schema, ensuring every developer workstation, CI test run, staging cluster, and production database stays cleanly synchronized.
+
+Rather than trapping DDL inside an opinionated schema builder DSL that lags behind real database capabilities, Ask uses plain, versioned `.sql` files stored in `migrations/` (`Ask.Db.Migration`). Writing real SQL gives you full access to composite primary keys, partial indexes, `CHECK` constraints, `GENERATED` columns, `JSONB` GIN indexes, triggers, and PostgreSQL extensions with zero abstraction leakage.
+
+## Generating Migration Files
+
+Use `ask-cli` to scaffold a timestamped `.sql` migration file prefixed with a 14-digit UTC timestamp (`YYYYMMDDHHMMSS`) so migrations created on parallel Git branches sort chronologically without version collisions:
+
+```sh
+ask make:migration create_books_table
+```
+
+To generate PostgreSQL-flavored DDL (`BIGINT GENERATED ALWAYS AS IDENTITY`, `TIMESTAMPTZ`, `BOOLEAN`), pass `--dialect postgres`:
+
+```sh
+ask make:migration create_books_table --dialect postgres
+```
+
+Running `ask make:resource Book` also generates an initial table migration automatically using your project's detected dialect.
+
+## Anatomy of a Migration File
+
+Each `.sql` file may contain `-- +ask Up` and `-- +ask Down` section markers (matched case-insensitively after trimming surrounding whitespace). Multiple SQL statements separated by semicolons are executed cleanly in sequence inside a transaction via `execBatch`.
+
+<CodeTabs tabs={['SQLite', 'PostgreSQL']}>
+  <div>
+```sql
+-- migrations/20261210120000_create_books_table.sql
+
+-- +ask Up
+CREATE TABLE IF NOT EXISTS "books" (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  isbn TEXT NOT NULL UNIQUE,
+  description TEXT,
+  published INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_books_published ON "books" (published);
+
+-- +ask Down
+DROP INDEX IF EXISTS idx_books_published;
+DROP TABLE IF EXISTS "books";
+```
+  </div>
+  <div>
+```sql
+-- migrations/20261210120000_create_books_table.sql
+
+-- +ask Up
+CREATE TABLE IF NOT EXISTS "books" (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  title TEXT NOT NULL,
+  isbn TEXT NOT NULL UNIQUE,
+  description TEXT,
+  published BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_books_published ON "books" (published);
+
+-- +ask Down
+DROP INDEX IF EXISTS idx_books_published;
+DROP TABLE IF EXISTS "books";
+```
+  </div>
+</CodeTabs>
+
+### Parsing and Version Rules
+
+- **Version identifier**: Derived directly from the filename without `.sql` (for example `"20261210120000_create_books_table"`).
+- **Ordering**: `loadMigrationsFromDir` loads all `.sql` files in the directory sorted in ascending lexicographical order.
+- **Files without markers**: If a `.sql` file omits `-- +ask Up` entirely, `parseMigrationSql` treats the entire file body as the `Up` SQL with an empty `Down` section.
+- **Empty `Up` guard**: If the `Up` section is blank or whitespace-only, `loadMigrationsFromDir` throws `DbMigrationError` immediately rather than recording an empty version.
+
+## Automatic Boot Execution and Tracking
+
+Whenever `useDatabase` is configured in `configureApp`, Ask automatically executes `runMigrationsFromDir db dir` during startup, right after opening `DbHandle` and **before** running `ServiceProvider` registrations or opening the Warp HTTP socket.
+
+### The `ask_migrations` Tracking Table
+
+Ask creates and manages a tracking table named `"ask_migrations"`:
+
+```sql
+CREATE TABLE IF NOT EXISTS "ask_migrations" (
+  "version" TEXT PRIMARY KEY,
+  "applied_at" TEXT NOT NULL
+);
+```
+
+Each pending migration executes its `upSql` statements and inserts `(version, utcIsoTimestamp)` into `"ask_migrations"` inside the exact same database transaction. If any statement fails, the entire migration rolls back atomically and `"ask_migrations"` remains untouched.
+
+### Safe Multi-Replica Deployments on PostgreSQL
+
+During rolling deployments in Kubernetes, ECS, or Fly.io, multiple new replicas often boot within milliseconds of each other. When `db.dialect == PostgresDialect`, both `runMigrations` and `rollbackLastMigration` acquire a transaction-scoped PostgreSQL advisory lock at the start of the migration transaction:
+
+```sql
+SELECT pg_advisory_xact_lock(7018573225951492467)
+```
+
+Replica 1 acquires the lock, applies the pending migrations, records them in `"ask_migrations"`, and commits (automatically releasing the lock). Replicas 2 through N block briefly on the lock, then query `"ask_migrations"`, observe that every version is already applied, and proceed immediately to start Warp with zero duplicate-DDL race errors.
+
+### Customizing the Directory or Disabling Auto-Migrations
+
+By default, Ask looks for migrations in `"migrations"`. Override the path with `useMigrationsDir`, or disable automatic startup migrations entirely with `disableAutoMigrations` (for example when your production database role has `SELECT/INSERT/UPDATE/DELETE` privileges only and a dedicated CI release step runs DDL under an admin role):
+
+```haskell
+app :: AskApp
+app = configureApp $ do
+  useDatabase (postgresFromEnv "postgres://localhost:5432/books")
+  useMigrationsDir "database/migrations"
+  -- Uncomment when running migrations in a dedicated pre-deploy job:
+  -- disableAutoMigrations
+  ...
+```
+
+## Programmatic Migration API
+
+All migration functions are exported from `Ask.Db.Migration` (and re-exported by `Ask`), allowing you to inspect migration state, build a standalone release-job migrator binary, or test rollbacks in Hspec:
+
+```haskell
+-- Load and parse all .sql files in a directory (sorted ascending)
+migs <- loadMigrationsFromDir "migrations"
+
+-- Apply all pending migrations; returns list of newly applied version names
+newlyApplied <- runMigrations db migs
+
+-- Convenience wrapper: loads directory (returning [] if directory does not exist) and applies
+applied <- runMigrationsFromDir db "migrations"
+
+-- Inspect applied vs pending status for every migration file
+statuses <- migrationStatus db migs
+-- [MigrationStatus { version = "20261210120000_create_books_table", applied = True }, ...]
+
+-- Fetch all applied version names from ask_migrations in ascending order
+versions <- appliedVersions db
+
+-- Roll back the single highest applied migration version atomically
+mRolledBack <- rollbackLastMigration db migs
+```
+
+### Example: Standalone Migration Binary for CI/CD
+
+If you call `disableAutoMigrations` in `App.hs` so application replicas run with least-privilege DB credentials, you can add a tiny 15-line `migrate` executable to your `.cabal` file that runs pending migrations before a rolling deployment:
+
+```haskell
+module Main (main) where
+
+import Ask
+import Ask.Db.Postgres (postgresFromEnv)
+
+main :: IO ()
+main = do
+  cfg <- loadConfig
+  db  <- postgresFromEnv "postgres://localhost:5432/books" cfg
+  applied <- runMigrationsFromDir db "migrations"
+  closeDbHandle db
+  putStrLn ("Applied migrations: " <> show applied)
+```
+
+## Rollbacks (`rollbackLastMigration`)
+
+Calling `rollbackLastMigration db migs` finds the highest version currently recorded in `"ask_migrations"`, locates its matching `Migration` entry in `migs`, executes its `downSql` section, and deletes that version row from `"ask_migrations"` inside a single transaction.
+
+<Callout variant="warning">
+  `rollbackLastMigration` requires both that the migration file still exists in `migs` and that its `-- +ask Down` section is non-empty; otherwise it throws `DbMigrationError`. Always test your `Down` SQL in an automated test (apply up, roll back down, apply up again) before merging destructive schema changes.
+</Callout>
+
+## Production Migration Best Practices
+
+1. **Never edit an already-deployed migration**: Once a `.sql` file has run in staging or production, `"ask_migrations"` considers that version complete and will never re-run it. Always create a new timestamped migration (`ask make:migration add_isbn_index`) to modify existing tables.
+2. **Use expand-and-contract for zero-downtime column renames**: During a rolling update, old and new application binaries run side by side briefly. Never drop or rename a column still queried by the currently running release. Instead: (1) deploy a migration adding the new nullable column, (2) deploy code writing to both and reading from the new column, (3) backfill existing rows, and (4) drop the old column in a subsequent release.
+3. **Watch table locks on large PostgreSQL tables**: In PostgreSQL 11+, `ALTER TABLE ... ADD COLUMN ... DEFAULT <constant>` is instant and metadata-only. Adding an index on a large production table, however, blocks writes unless created with `CREATE INDEX CONCURRENTLY` (which must run outside a transaction block in a dedicated maintenance script).
+4. **Keep SQLite and PostgreSQL test parity in mind**: If you deploy to PostgreSQL in production and want integration tests to exercise exact PostgreSQL DDL (such as `TIMESTAMPTZ`, `JSONB`, or `GENERATED ALWAYS AS IDENTITY`), run your integration test suite against a local or CI PostgreSQL test database rather than mixing SQLite-only syntax in `migrations/`.

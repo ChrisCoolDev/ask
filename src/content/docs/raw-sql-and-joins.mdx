@@ -1,0 +1,180 @@
+---
+title: Raw SQL & Joins
+section: Database
+description: Execute parameterized raw SQL for multi-table JOINs, aggregations, CTEs, UPSERTs, and dialect-aware queries in Ask.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+`Ask.Db.QueryBuilder` handles single-table `SELECT`, `COUNT`, `INSERT`, `UPDATE`, `DELETE`, and pagination cleanly with zero SQL boilerplate. However, real applications regularly need multi-table `INNER JOIN` and `LEFT JOIN` queries, `GROUP BY` / `HAVING` analytics, Common Table Expressions (CTEs), `OR` predicates, window functions, or PostgreSQL `ON CONFLICT` upserts and `JSONB` operators.
+
+Ask makes dropping down to parameterized raw SQL first-class and type-safe through `Ask.Db.Connection`, reusing the exact same `SqlValue` parameter binding, `FromSqlRow` row decoding, connection pools, and transactions as `QueryBuilder`.
+
+## Raw SQL Primitives
+
+`Ask.Db.Connection` provides two parallel sets of raw SQL helpers: direct `DbConnection` functions for repositories (`IO`), and `Has DbHandle env` wrappers for handlers or `AskM` computations.
+
+### On `DbConnection` (Repositories)
+
+- `queryRows :: FromSqlRow a => DbConnection -> Text -> [SqlValue] -> IO [a]`: executes a parameterized query and decodes every row via `fromSqlRow`, throwing `DbDecodeError` if any row fails to decode.
+- `queryOne :: FromSqlRow a => DbConnection -> Text -> [SqlValue] -> IO (Maybe a)`: returns the first decoded row or `Nothing`.
+- `executeSql :: DbConnection -> Text -> [SqlValue] -> IO Int64`: executes a parameterized `INSERT`, `UPDATE`, or `DELETE` statement and returns the affected row count.
+- `conn.execBatch :: Text -> IO ()`: executes a multi-statement raw SQL script without parameters (used by migrations and `PRAGMA` / `SAVEPOINT` commands).
+
+### Inside `AskM` (`AppHandler`)
+
+- `dbQuery :: (Has DbHandle env, FromSqlRow a) => Text -> [SqlValue] -> AskM env [a]`
+- `dbQueryOne :: (Has DbHandle env, FromSqlRow a) => Text -> [SqlValue] -> AskM env (Maybe a)`
+- `dbExecute :: Has DbHandle env => Text -> [SqlValue] -> AskM env Int64`
+
+<Callout variant="warning">
+  Never interpolate user input into raw SQL strings with `(<>)`. Always pass user values in the `[SqlValue]` parameter list so SQLite (`direct-sqlite`) and PostgreSQL (`libpq` `PQ.execParams`) bind them strictly as data, preventing SQL injection.
+</Callout>
+
+## Multi-Table `JOIN` Queries and Projection DTOs
+
+When joining `books` with `authors`, define a dedicated projection record in your `Domain` module implementing `FromSqlRow` and `ToJSON`:
+
+```haskell
+module LibraryApi.Domain.BookSummary
+  ( BookWithAuthor (..)
+  ) where
+
+import Ask
+import Data.Aeson (ToJSON (..), defaultOptions, genericToEncoding)
+import Data.Int (Int64)
+import Data.Text (Text)
+import GHC.Generics (Generic)
+
+data BookWithAuthor = BookWithAuthor
+  { bookId     :: !Int64
+  , title      :: !Text
+  , published  :: !Bool
+  , authorId   :: !Int64
+  , authorName :: !Text
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance ToJSON BookWithAuthor where
+  toEncoding = genericToEncoding defaultOptions
+
+instance FromSqlRow BookWithAuthor where
+  fromSqlRow row =
+    BookWithAuthor
+      <$> col 0 row
+      <*> col 1 row
+      <*> col 2 row
+      <*> col 3 row
+      <*> col 4 row
+```
+
+Execute the `INNER JOIN` inside your repository using `queryRows`:
+
+```haskell
+listBooksWithAuthors :: DbHandle -> Bool -> IO [BookWithAuthor]
+listBooksWithAuthors db onlyPublished = withDbConnection db $ \conn -> do
+  let ph = case conn.dialect of
+        SqliteDialect   -> "?"
+        PostgresDialect -> "$1"
+      sql =
+        "SELECT b.id, b.title, b.published, a.id, a.name \
+        \FROM books b \
+        \INNER JOIN authors a ON a.id = b.author_id \
+        \WHERE b.published = " <> ph <> " \
+        \ORDER BY b.id DESC"
+  queryRows @BookWithAuthor conn sql [SqlBool onlyPublished]
+```
+
+Notice how switching on `conn.dialect` lets the exact same repository function run seamlessly against `sqliteInMemory` in local tests and `ask-db-postgres` in production!
+
+## Handling Nullable `LEFT JOIN` Columns
+
+When performing a `LEFT JOIN`, columns from the right-hand table can be `NULL` whenever no matching row exists. Wrap those fields in `Maybe` on your projection record; `FromSqlValue (Maybe a)` automatically maps `SqlNull` to `Right Nothing` and non-null values to `Just <$> fromSqlValue v`:
+
+```haskell
+data AuthorStats = AuthorStats
+  { authorId    :: !Int64
+  , authorName  :: !Text
+  , bookCount   :: !Int64
+  , latestTitle :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance FromSqlRow AuthorStats where
+  fromSqlRow row =
+    AuthorStats
+      <$> col 0 row
+      <*> col 1 row
+      <*> col 2 row
+      <*> col 3 row
+```
+
+## Aggregations, `GROUP BY`, and CTEs
+
+Raw SQL shines for reporting queries using `COUNT`, `SUM`, `COALESCE`, `GROUP BY`, `HAVING`, and Common Table Expressions:
+
+```haskell
+topAuthors :: DbHandle -> Int64 -> IO [AuthorStats]
+topAuthors db minBooks = withDbConnection db $ \conn -> do
+  let ph = case conn.dialect of
+        SqliteDialect   -> "?"
+        PostgresDialect -> "$1"
+      sql =
+        "WITH ranked_books AS ( \
+        \  SELECT author_id, title, ROW_NUMBER() OVER (PARTITION BY author_id ORDER BY id DESC) AS rn \
+        \  FROM books \
+        \) \
+        \SELECT a.id, a.name, COUNT(b.id) AS book_count, MAX(CASE WHEN rb.rn = 1 THEN rb.title END) \
+        \FROM authors a \
+        \LEFT JOIN books b ON b.author_id = a.id \
+        \LEFT JOIN ranked_books rb ON rb.author_id = a.id AND rb.rn = 1 \
+        \GROUP BY a.id, a.name \
+        \HAVING COUNT(b.id) >= " <> ph <> " \
+        \ORDER BY book_count DESC, a.id ASC"
+  queryRows @AuthorStats conn sql [SqlInteger minBooks]
+```
+
+## Ad-Hoc Decoding with `SqlRow`
+
+For quick one-off scalar queries (such as fetching a single `SUM`, `MAX`, or `EXISTS` result) where defining a dedicated record type feels excessive, decode `SqlRow` directly using `queryOne @SqlRow` and `col`:
+
+```haskell
+totalRevenueCents :: DbHandle -> IO Int64
+totalRevenueCents db = withDbConnection db $ \conn -> do
+  mRow <- queryOne @SqlRow conn "SELECT COALESCE(SUM(total_cents), 0) FROM invoices WHERE paid = 1" []
+  case mRow of
+    Nothing  -> pure 0
+    Just row -> either (throwIO . DbDecodeError) pure (col @Int64 0 row)
+```
+
+## Upserts (`ON CONFLICT`) and PostgreSQL `JSONB`
+
+Both SQLite and PostgreSQL support standard `INSERT ... ON CONFLICT ... DO UPDATE` upserts:
+
+```haskell
+upsertSetting :: DbHandle -> Text -> Text -> IO Int64
+upsertSetting db key val = withDbConnection db $ \conn ->
+  let sql = case conn.dialect of
+        SqliteDialect ->
+          "INSERT INTO settings (key, value) VALUES (?, ?) \
+          \ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        PostgresDialect ->
+          "INSERT INTO settings (key, value) VALUES ($1, $2) \
+          \ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+   in executeSql conn sql [SqlText key, SqlText val]
+```
+
+On PostgreSQL, `SqlJson Aeson.Value` binds natively with OID `3802` (`JSONB`) and decodes both `JSON` (OID `114`) and `JSONB` (OID `3802`) directly into `Aeson.Value`, letting you query with `@>`, `->>`, and `jsonb_set` seamlessly:
+
+```haskell
+findByMetaTag :: DbHandle -> Text -> IO [Book]
+findByMetaTag db tag = withDbConnection db $ \conn ->
+  queryRows @Book conn
+    "SELECT id, title, description, published FROM books WHERE metadata @> $1"
+    [SqlJson (object ["tag" .= tag])]
+```
+
+<Callout variant="tip">
+  On `ask-db-sqlite` with WAL mode enabled, `withDbConnection` automatically routes single-statement read-only `SELECT` raw SQL queries to the 8-connection concurrent reader pool. Note that queries beginning with `WITH ...` or containing multiple statements route safely through the writer connection unless executed inside an existing transaction.
+</Callout>

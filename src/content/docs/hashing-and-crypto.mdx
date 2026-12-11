@@ -1,0 +1,144 @@
+---
+title: Hashing & Cryptography
+section: Security
+description: Build secure PasswordHasher Handles, HMAC-SHA256 webhook verifiers, and opaque token generators in Ask using crypton and constant-time comparisons.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Ask handles HS256 JWT signing and constant-time verification natively inside `Ask.Http.Jwt` using the `crypton` and `ram` (`Data.ByteArray.constEq`) packages, which are already part of `ask-http`'s dependency closure.
+
+Most production APIs also need three additional cryptographic building blocks: password hashing for user registration and login, cryptographically secure opaque token generation (for API keys, refresh tokens, and password resets), and HMAC-SHA256 signature verification for incoming third-party webhooks (such as Stripe, GitHub, or Slack).
+
+Rather than calling low-level crypto functions directly inside controllers, Ask's Handle pattern lets you wrap these operations in clean, injectable Handles registered in `ContainerBuilder`, complete with fast deterministic fakes for unit tests.
+
+## Password Hashing Handle (`PasswordHasher`)
+
+Add `crypton` and `ram` to your application's `.cabal` `build-depends` (they are already cached in your build plan because `ask-http` depends on them). Wrap `Crypto.KDF.BCrypt` inside a `PasswordHasher` Handle:
+
+```haskell
+module MyApi.Security.PasswordHasher
+  ( PasswordHasher (..)
+  , mkBcryptHasher
+  , mkFastTestHasher
+  , registerPasswordHasher
+  ) where
+
+import Ask (ContainerBuilder, singleton)
+import Crypto.KDF.BCrypt qualified as BCrypt
+import Data.Text (Text)
+import Data.Text.Encoding qualified as TE
+
+data PasswordHasher = PasswordHasher
+  { hashPassword   :: Text -> IO Text
+  , verifyPassword :: Text -> Text -> Bool
+  }
+
+-- | Production password hasher using BCrypt (cost factor 12).
+mkBcryptHasher :: Int -> PasswordHasher
+mkBcryptHasher cost =
+  PasswordHasher
+    { hashPassword = \plain -> do
+        hashed <- BCrypt.hashPassword cost (TE.encodeUtf8 plain)
+        pure (TE.decodeUtf8 hashed)
+    , verifyPassword = \plain storedHash ->
+        BCrypt.validatePassword (TE.encodeUtf8 plain) (TE.encodeUtf8 storedHash)
+    }
+
+-- | Instant deterministic hasher for unit tests ONLY.
+mkFastTestHasher :: PasswordHasher
+mkFastTestHasher =
+  PasswordHasher
+    { hashPassword = \plain -> pure ("test-hash:" <> plain)
+    , verifyPassword = \plain stored -> stored == ("test-hash:" <> plain)
+    }
+
+registerPasswordHasher :: ContainerBuilder ()
+registerPasswordHasher = singleton (mkBcryptHasher 12)
+```
+
+<Callout variant="tip">
+  Using a `PasswordHasher` Handle keeps BCrypt's intentionally slow work factor (`cost = 12`, ~250ms per hash) in production while letting your unit and HTTP test suites swap in `mkFastTestHasher` so 100 login tests execute in milliseconds instead of 25 seconds.
+</Callout>
+
+### Preventing Timing Attacks During Login
+
+When verifying credentials in `AuthService.login`, always return the exact same generic `401 UNAUTHORIZED` message (`"Invalid email or password"`) whether the email does not exist or the password fails verification. Never reveal which field failed, and never log plaintext passwords or raw tokens via `writeLog`.
+
+## Generating Opaque API Keys and Refresh Tokens
+
+When issuing API keys, session tokens, or refresh tokens stored in your database, follow two strict security rules:
+
+1. Generate high-entropy random bytes using a CSPRNG (`Crypto.Random.getRandomBytes 32`) encoded as URL-safe base64 (`Data.ByteString.Base64.URL.encodeUnpadded`).
+2. Store only a **SHA-256 digest** of the token in SQL (`tokens.token_hash`), returning the plaintext token to the user exactly once upon creation. That way, even a leaked database backup cannot be used to impersonate active API tokens.
+
+```haskell
+module MyApi.Security.Tokens
+  ( generateOpaqueToken
+  , hashTokenSha256
+  ) where
+
+import Crypto.Hash (Digest, SHA256, hash)
+import Crypto.Random (getRandomBytes)
+import Data.ByteArray qualified as BA
+import Data.ByteString qualified as BS
+import Data.ByteString.Base64.URL qualified as B64Url
+import Data.Text (Text)
+import Data.Text.Encoding qualified as TE
+
+generateOpaqueToken :: Text -> IO Text
+generateOpaqueToken prefix = do
+  rawBytes <- getRandomBytes 32 :: IO BS.ByteString
+  pure (prefix <> "_" <> TE.decodeUtf8 (B64Url.encodeUnpadded rawBytes))
+
+hashTokenSha256 :: Text -> Text
+hashTokenSha256 rawToken =
+  let digest = hash (TE.encodeUtf8 rawToken) :: Digest SHA256
+      digestBytes = BA.convert digest :: BS.ByteString
+   in TE.decodeUtf8 (B64Url.encodeUnpadded digestBytes)
+```
+
+When authenticating incoming requests via `bearerAuthMiddleware`, hash the incoming `tok` with `hashTokenSha256 tok` and look up `whereEq "token_hash" hashed` in your repository.
+
+## Verifying Incoming Webhook Signatures (HMAC-SHA256)
+
+Webhook providers (GitHub's `X-Hub-Signature-256`, Stripe, Slack, Shopify) sign the **exact raw HTTP request body bytes** with a shared secret using HMAC-SHA256. Because Ask's `readBody` lazily reads and caches the raw bytes on `Request`, a webhook verification middleware can inspect the exact bytes while still allowing the downstream controller to call `jsonBody req` afterwards!
+
+```haskell
+module MyApi.Http.WebhookAuth
+  ( verifyHmacSha256Middleware
+  ) where
+
+import Ask
+import Crypto.Hash (SHA256)
+import Crypto.MAC.HMAC (HMAC, hmac)
+import Data.ByteArray qualified as BA
+import Data.ByteString qualified as BS
+import Data.ByteString.Base64.URL qualified as B64Url
+import Data.ByteString.Lazy qualified as BSL
+import Data.Text.Encoding qualified as TE
+
+verifyHmacSha256Middleware :: BS.ByteString -> AppMiddleware
+verifyHmacSha256Middleware webhookSecret next req = case header "X-Webhook-Signature" req of
+  Nothing -> abortUnauthorized "Missing webhook signature header"
+  Just providedSig -> do
+    rawLazyBody <- readBody req
+    let rawStrict = BSL.toStrict rawLazyBody
+        expectedMac = hmac webhookSecret rawStrict :: HMAC SHA256
+        expectedSig = B64Url.encodeUnpadded (BA.convert expectedMac :: BS.ByteString)
+        providedBytes = TE.encodeUtf8 providedSig
+    if BA.constEq providedBytes expectedSig
+      then next req
+      else abortUnauthorized "Invalid webhook signature"
+```
+
+<Callout variant="warning">
+  Always compare MACs and cryptographic digests with `Data.ByteArray.constEq` rather than `(==)`. Standard equality short-circuits on the first differing byte, creating a timing side-channel that attackers can exploit to forge signatures byte by byte.
+</Callout>
+
+## Secret Management and Rotation
+
+Never hardcode signing secrets (`JWT_SECRET`, `WEBHOOK_SECRET`, API keys) inside Haskell source files or commit `.env` to Git. Read secrets through `Ask.Core.Config` at boot, and fail startup immediately if a required secret is absent in production.
+
+When rotating a signing secret with zero downtime (for example rotating `JWT_SECRET` across active users), accept two keys during the transition window (`JWT_SECRET` for signing new tokens and verifying, plus optional `JWT_SECRET_PREVIOUS` as a verification fallback inside `bearerAuthMiddleware` using `verifyJwtHs256`), then remove `JWT_SECRET_PREVIOUS` once all older tokens have expired.

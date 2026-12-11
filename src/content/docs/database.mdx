@@ -1,0 +1,155 @@
+---
+title: Getting Started
+section: Database
+description: Connect Ask to SQLite WAL or pooled PostgreSQL, execute reentrant transactions with savepoints, and decode SqlRow values.
+---
+import Callout from '../../components/Callout.astro';
+import CodeTabs from '../../components/CodeTabs.astro';
+
+## Introduction
+
+Ask ships with a backend-agnostic database abstraction in `ask-db` paired with two production-grade drivers: `ask-db-sqlite` (built on `direct-sqlite` and `resource-pool`) and `ask-db-postgres` (built on `postgresql-libpq` and `resource-pool`).
+
+Both drivers construct the exact same `DbHandle` record, exposing connection borrowing, atomic transactions with automatic nested savepoints, dialect-aware query rendering, pagination, and versioned SQL migrations behind one uniform API.
+
+## Configuring Your Database Driver
+
+Attach a database opener (`Config -> IO DbHandle`) inside `configureApp` via `useDatabase`. During boot, Ask opens the handle inside `bracket` (guaranteeing `closeDbHandle` runs cleanly on shutdown), executes any pending migrations from `migrations/`, and registers `DbHandle` into the IoC `Container`.
+
+<CodeTabs tabs={['SQLite (ask-db-sqlite)', 'PostgreSQL (ask-db-postgres)']}>
+  <div>
+```haskell
+module BooksApi.App (app) where
+
+import Ask
+import Ask.Db.Sqlite (sqliteFromEnv)
+import BooksApi.Providers.AppServiceProvider (appProviders)
+import BooksApi.Routes.Api (apiRoutes)
+
+app :: AskApp
+app = configureApp $ do
+  useAppName "BooksApi"
+  useDatabase (sqliteFromEnv "books.sqlite3")
+  register appProviders
+  useRoutes apiRoutes
+```
+  </div>
+  <div>
+```haskell
+module BooksApi.App (app) where
+
+import Ask
+import Ask.Db.Postgres (postgresFromEnv)
+import BooksApi.Providers.AppServiceProvider (appProviders)
+import BooksApi.Routes.Api (apiRoutes)
+
+app :: AskApp
+app = configureApp $ do
+  useAppName "BooksApi"
+  useDatabase (postgresFromEnv "postgres://postgres:postgres@localhost:5432/books_api")
+  register appProviders
+  useRoutes apiRoutes
+```
+  </div>
+</CodeTabs>
+
+### SQLite Driver Architecture (`ask-db-sqlite`)
+
+`sqliteFromEnv defaultPath cfg` reads `DB_PATH` from `Config` (falling back to `defaultPath`) and opens a database with `defaultSqliteConfig`:
+
+- **WAL Mode (`enableWal = True`)**: Executes `PRAGMA journal_mode = WAL;` for file-backed databases so readers never block writers and writers never block readers.
+- **Foreign Keys (`enableForeignKeys = True`)**: Executes `PRAGMA foreign_keys = ON;` on startup.
+- **Busy Timeout (`busyTimeoutMs = 5000`)**: Configures a 5-second retry window before surfacing `SQLITE_BUSY`.
+- **Concurrent WAL Reader Pool (`readerPoolSize = 8`)**: Opens a `resource-pool` of up to 8 read-only connections (`SQLOpenReadOnly`, `SQLOpenNoMutex`, `PRAGMA query_only = ON`). Outside an active transaction, `withDbConnection` inspects incoming queries: pure single-statement `SELECT` queries (excluding `last_insert_rowid()` and `changes()`) automatically route to the concurrent reader pool while writes serialize safely through the writer `MVar`.
+- **Prepared Statement Cache (`statementCacheSize = 64`)**: Each connection caches up to 64 compiled `SQL3.Statement` handles in an `IORef` map, resetting and clearing bindings after every execution and evicting statements safely on schema batches (`execBatch`) or errors.
+
+For fine-grained control, construct a `SqliteConfig` manually and call `openSqliteDb` or `withSqliteDb`. For fast isolated tests, use `sqliteInMemory` or `inMemorySqliteConfig` (which opens `":memory:"` with `enableWal = False` and `readerPoolSize = 0`).
+
+### PostgreSQL Driver Architecture (`ask-db-postgres`)
+
+`postgresFromEnv defaultUrl cfg` reads four environment variables via `postgresConfigFromEnv`:
+
+- `DATABASE_URL` (falls back to `defaultUrl`)
+- `DB_POOL_SIZE` (default `16`, minimum `1`)
+- `DB_POOL_IDLE_TIMEOUT` (default `60` seconds)
+- `DB_CONNECT_TIMEOUT` (default `10` seconds, appended automatically to the connection string if `connect_timeout` is not already present)
+
+`openPostgresDb` wraps `PQ.connectdb` and `PQ.finish` inside a `resource-pool`. Whenever a connection is borrowed or encounters an exception, the driver verifies `PQ.status conn == PQ.ConnectionOk` and destroys unhealthy connections rather than returning them to the pool. Integers (`Int64`), decimals (`Scientific`), and hex `bytea` fields are parsed directly from strict `ByteString`s without intermediate `String` allocations.
+
+## Borrowing Connections and Running Transactions
+
+### Inside Repositories (`IO`)
+
+Repositories hold a `DbHandle` directly and use `withDbConnection` for reads or single statements and `withDbTransaction` for atomic multi-statement writes:
+
+```haskell
+withDbConnection  :: DbHandle -> (DbConnection -> IO a) -> IO a
+withDbTransaction :: DbHandle -> (DbConnection -> IO a) -> IO a
+```
+
+On SQLite, top-level `withDbTransaction` issues `BEGIN IMMEDIATE;` (acquiring the write lock immediately to prevent deferred upgrade deadlocks) and commits or rolls back cleanly on exceptions. On PostgreSQL, it checks out a single pooled connection, issues `BEGIN;`, runs your callback, and runs `COMMIT;` or `ROLLBACK;` before returning (or destroying) the connection.
+
+### Inside Handlers and Services (`AskM`)
+
+Whenever `Has DbHandle env` is satisfied (including inside every `AppHandler`), `Ask.Db.Connection` provides convenient wrappers that inject `DbHandle` automatically:
+
+```haskell
+withDb        :: Has DbHandle env => (DbConnection -> IO a) -> AskM env a
+inTransaction :: Has DbHandle env => (DbConnection -> IO a) -> AskM env a
+dbQuery       :: (Has DbHandle env, FromSqlRow a) => Text -> [SqlValue] -> AskM env [a]
+dbQueryOne    :: (Has DbHandle env, FromSqlRow a) => Text -> [SqlValue] -> AskM env (Maybe a)
+dbExecute     :: Has DbHandle env => Text -> [SqlValue] -> AskM env Int64
+```
+
+### Reentrant Transactions and Nested Savepoints
+
+Both SQLite and PostgreSQL drivers maintain a per-thread `TxRegistry` mapping `ThreadId` to `(activeTxConn, nestingDepth)`:
+
+1. **Reentrant Connections**: If a function executing inside `withDbTransaction` calls a repository method that uses `withDbConnection`, `withDbConnection` detects the active transaction on the current thread and immediately reuses `txConn` instead of grabbing a second pooled connection (which would miss uncommitted writes or risk pool exhaustion).
+2. **Automatic Nested Savepoints**: If a function executing inside `withDbTransaction` calls `withDbTransaction` again, `withNestedSavepoint` automatically executes `SAVEPOINT ask_sp_<depth>;`. If the inner block succeeds, it issues `RELEASE SAVEPOINT ask_sp_<depth>;`; if the inner block throws an exception, it issues `ROLLBACK TO SAVEPOINT ask_sp_<depth>; RELEASE SAVEPOINT ask_sp_<depth>;` and rethrows the exception.
+
+<Callout variant="tip">
+  This means a service method can wrap calls to two completely separate repositories (for example `orderRepo.create` and `inventoryRepo.decrement`) inside a single `withDbTransaction db` block and guarantee full atomicity with zero changes to either repository.
+</Callout>
+
+## Typed SQL Values and Row Decoding (`Ask.Db.Types`)
+
+Ask exchanges data between Haskell and SQL through the driver-agnostic `SqlValue` sum type:
+
+| `SqlValue` | Haskell Types (`ToSqlValue` / `FromSqlValue`) | SQLite Representation | PostgreSQL OID |
+| --- | --- | --- | --- |
+| `SqlNull` | `Nothing` (`Maybe a`) | `NULL` | `NULL` |
+| `SqlInteger !Int64` | `Int`, `Int64` | `INTEGER` | `INT2` (21), `INT4` (23), `INT8` (20) |
+| `SqlDouble !Double` | `Double` | `REAL` | `FLOAT4` (700), `FLOAT8` (701) |
+| `SqlNumeric !Scientific` | `Scientific` | Decimal `TEXT` | `NUMERIC` (1700) |
+| `SqlText !Text` | `Text`, `String` | `TEXT` | `TEXT` / `VARCHAR` |
+| `SqlBlob !BS.ByteString` | `BS.ByteString` | `BLOB` | `BYTEA` (17, binary encode / hex decode) |
+| `SqlBool !Bool` | `Bool` | `INTEGER` `0` / `1` | `BOOL` (16) |
+| `SqlTimestamp !UTCTime` | `UTCTime` | ISO-8601 `TEXT` | `TIMESTAMP` (1114), `TIMESTAMPTZ` (1184) |
+| `SqlUuid !UUID` | `UUID` | UUID `TEXT` | `UUID` (2950) |
+| `SqlJson !Aeson.Value` | `Aeson.Value` | JSON `TEXT` | `JSON` (114), `JSONB` (3802) |
+
+### Implementing `FromSqlRow`
+
+A raw result row is a `type SqlRow = Vector SqlValue` providing `O(1)` indexed access. Implement `FromSqlRow` on your domain types using `col :: FromSqlValue a => Int -> SqlRow -> Either Text a`:
+
+```haskell
+data Book = Book
+  { id          :: !Int64
+  , title       :: !Text
+  , description :: !(Maybe Text)
+  , published   :: !Bool
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON, ToJSON)
+
+instance FromSqlRow Book where
+  fromSqlRow row =
+    Book
+      <$> col 0 row
+      <*> col 1 row
+      <*> col 2 row
+      <*> col 3 row
+```
+
+`col` checks bounds safely before calling `fromSqlValue`. If a column index is out of bounds or a SQL value does not match the expected Haskell type, `queryRows` and `runSelect` throw `DbDecodeError` with a clear error message. Notice that `FromSqlValue` handles cross-dialect differences automatically: for example, `FromSqlValue Bool` accepts both PostgreSQL `SqlBool` and SQLite `SqlInteger 0` / `1`, and `FromSqlValue UTCTime`, `UUID`, and `Aeson.Value` accept both native PostgreSQL constructors and SQLite `SqlText` representations.

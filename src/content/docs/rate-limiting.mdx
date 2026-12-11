@@ -1,0 +1,189 @@
+---
+title: Rate Limiting
+section: Digging Deeper
+description: Protect API endpoints against abuse and bursts with Ask's lock-free STM sliding-window rate limiter, custom client key extractors, per-route quotas, and HTTP 429 headers.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Unbounded API endpoints are vulnerable to credential stuffing, accidental infinite retry loops in client SDKs, and aggressive scraping. `Ask.Http.Security` provides `newRateLimitMiddleware`, a fast, lock-free rate limiter built natively on Haskell's **Software Transactional Memory (`STM`)** and monotonic nanosecond clocks (`GHC.Clock.getMonotonicTimeNSec`).
+
+Because all quota buckets live inside a single `TVar (Map Text (Int, Word64))`, `newRateLimitMiddleware` handles thousands of concurrent Warp green threads safely with microsecond overhead and zero external Redis infrastructure required to get started.
+
+## Configuring a Global Rate Limiter
+
+Instantiate the middleware **once** during startup (for example inside a `mkApp :: IO AskApp` function called from `app/Main.hs`) and register it via `addMiddleware` or `useMiddlewares`:
+
+```haskell
+module MyApi.App (mkApp) where
+
+import Ask
+import Ask.Db.Sqlite (sqliteFromEnv)
+import MyApi.Providers.AppServiceProvider (appProviders)
+import MyApi.Routes.Api (apiRoutes)
+
+mkApp :: IO AskApp
+mkApp = do
+  apiLimiter <-
+    newRateLimitMiddleware
+      defaultRateLimitConfig
+        { maxRequests   = 100
+        , windowSeconds = 60
+        }
+
+  pure $ configureApp $ do
+    useAppName "my-api"
+    useDatabase (sqliteFromEnv "app.sqlite3")
+    addMiddleware apiLimiter
+    register appProviders
+    useRoutes apiRoutes
+```
+
+### Default Configuration (`defaultRateLimitConfig`)
+
+```haskell
+data RateLimitConfig = RateLimitConfig
+  { maxRequests   :: !Int
+  , windowSeconds :: !Int
+  , keyExtractor  :: Request -> Text
+  }
+
+defaultRateLimitConfig :: RateLimitConfig
+defaultRateLimitConfig =
+  RateLimitConfig
+    { maxRequests   = 100
+    , windowSeconds = 60
+    , keyExtractor  = defaultRateLimitKey
+    }
+```
+
+Internally, `newRateLimitMiddleware` clamps both `maxRequests` and `windowSeconds` with `max 1`, preventing zero or negative configuration values from causing division errors or blocking all traffic permanently.
+
+<Callout variant="warning">
+  Always call `newRateLimitMiddleware` **once** at startup and pass the resulting `Middleware` into `configureApp` or your `RouteBuilder`. Calling `newRateLimitMiddleware` inside a per-request handler would allocate a fresh empty `TVar` on every request and effectively disable rate limiting.
+</Callout>
+
+## Client Key Extraction (`keyExtractor`)
+
+The `keyExtractor :: Request -> Text` callback decides which quota bucket an incoming request consumes.
+
+### Default IP Extraction (`defaultRateLimitKey`)
+
+Out of the box, `defaultRateLimitKey` resolves the caller's IP address from standard reverse-proxy headers in strict priority order:
+
+1. **`X-Forwarded-For`**: Extracts the leftmost comma-separated IP address (`fst (T.breakOn "," xff)`), trimmed of whitespace.
+2. **`X-Real-IP`**: Used when `X-Forwarded-For` is missing or blank.
+3. **`"global"`**: Fallback bucket when neither header is present.
+
+<Callout variant="note">
+  When deploying behind Nginx, Caddy, Envoy, or a cloud Load Balancer, configure your proxy to overwrite or append client IPs cleanly in `X-Forwarded-For` / `X-Real-IP` so callers cannot spoof arbitrary `X-Forwarded-For` headers to bypass IP throttling.
+</Callout>
+
+### Per-User and Tiered Quotas
+
+Because `keyExtractor` receives the full `Request`, you can key quotas by authenticated user subject (`JwtClaims`), tenant ID, API key header, or route path:
+
+```haskell
+perUserLimiter <-
+  newRateLimitMiddleware
+    RateLimitConfig
+      { maxRequests   = 120
+      , windowSeconds = 60
+      , keyExtractor  = \req -> case attribute @JwtClaims req of
+          Just claims -> "user:" <> claims.subject
+          Nothing     -> "ip:" <> defaultRateLimitKey req
+      }
+```
+
+When keying by `JwtClaims`, always place `useMiddleware (jwtAuthMiddleware jwtCfg)` **before** `useMiddleware perUserLimiter` inside your route group so `JwtClaims` is already populated in `RequestAttributes`.
+
+### Endpoint-Specific Multi-Tier Limiters
+
+Authentication, password reset, OTP verification, and expensive export endpoints typically need much tighter windows than standard read APIs. Instantiate dedicated limiters and attach them selectively via `withMiddlewares` in `Routes/Api.hs`:
+
+```haskell
+apiRoutes :: JwtConfig -> AppMiddleware -> AppMiddleware -> AppRoutes
+apiRoutes jwtCfg loginLimiter exportLimiter =
+  group "/api/v1" $ do
+    get "/health" HealthController.index
+
+    -- Strict brute-force protection: 5 attempts per 60 seconds per IP
+    withMiddlewares [loginLimiter] $ do
+      post "/auth/login"           AuthController.login
+      post "/auth/forgot-password" AuthController.forgotPassword
+
+    -- Authenticated endpoints
+    group "" $ do
+      useMiddleware (jwtAuthMiddleware jwtCfg)
+      apiResource "/books" BookController.resource
+
+      -- Heavy CSV export: 10 requests per 5 minutes per user
+      withMiddlewares [exportLimiter] $ do
+        post "/reports/export" ReportController.export
+```
+
+### Combining Rate Limiting with CORS
+
+Keep `corsMiddleware` outermost in your global middleware stack (outside `apiLimiter`). That way, browser `OPTIONS` preflight requests return immediately without consuming a caller's rate-limit quota, and HTTP `429` error responses still carry valid `Access-Control-Allow-Origin` headers so SPAs can display a friendly "Please slow down" notice. Remember to add `"X-RateLimit-Limit"`, `"X-RateLimit-Remaining"`, and `"Retry-After"` to `CorsConfig.exposedHeaders` if frontend JavaScript reads them.
+
+## Rate-Limit Response Headers and HTTP `429` Format
+
+Every response passing through `newRateLimitMiddleware` carries standard rate-limit headers:
+
+| Header | When Emitted | Meaning |
+| --- | --- | --- |
+| `X-RateLimit-Limit` | Always | Maximum requests permitted per window (`maxRequests`). |
+| `X-RateLimit-Remaining` | Always | Remaining requests allowed in the current window (`0` when throttled). |
+| `Retry-After` | On HTTP `429` | Whole seconds remaining (rounded up, minimum `1`) until the current window resets. |
+
+When a caller exceeds `maxRequests`, `newRateLimitMiddleware` short-circuits immediately without running downstream controllers or touching the database and returns HTTP `429`:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Content-Type: application/json; charset=utf-8
+X-RateLimit-Limit: 5
+X-RateLimit-Remaining: 0
+Retry-After: 42
+
+{
+  "status": 429,
+  "code": "TOO_MANY_REQUESTS",
+  "message": "Too Many Requests"
+}
+```
+
+## Memory Pruning and Distributed Multi-Replica Quotas
+
+### Bounded Memory Under Key-Flood Attacks
+
+If an attacker sprays requests with thousands of distinct spoofed keys, an unpruned map would leak memory. Whenever the STM map inside `newRateLimitMiddleware` exceeds **1,024 active keys**, the atomic STM transaction automatically prunes all expired windows (`nowNs - startNs < windowNs`) before inserting the new bucket, bounding memory consumption cleanly without spawning background sweeper threads.
+
+### Scaling Across Multiple Replicas
+
+Because `newRateLimitMiddleware` lives in process memory:
+
+- **Single-node deployments**: Enforces exact quotas across all concurrent Warp threads.
+- **Multi-replica clusters**: Each replica enforces `maxRequests` independently (effective fleet limit is roughly `replicas * maxRequests`). When strict fleet-wide throttling is required across dozens of pods, combine Ask's in-process limiter (as fast per-pod overload protection) with edge throttling at Cloudflare, Envoy, Nginx, or a Redis-backed rate-limiter Handle.
+
+## Testing Rate-Limited Routes
+
+Because `newRateLimitMiddleware` uses a real monotonic clock inside an isolated `TVar`, testing rate limiting in Hspec is fast and deterministic:
+
+```haskell
+it "returns 429 with Retry-After once maxRequests is exceeded" $ do
+  limiter <- newRateLimitMiddleware
+    defaultRateLimitConfig { maxRequests = 2, windowSeconds = 60 }
+  let handler = limiter (\_ -> text 200 "ok")
+      req = (emptyRequest GET "/ping") { headers = [("X-Real-IP", "198.51.100.7")] }
+
+  r1 <- runAskM emptyContainer (handler req)
+  r2 <- runAskM emptyContainer (handler req)
+  r3 <- runAskM emptyContainer (handler req)
+
+  r1.status `shouldBe` 200
+  r2.status `shouldBe` 200
+  r3.status `shouldBe` 429
+  lookup "X-RateLimit-Remaining" r3.headers `shouldBe` Just "0"
+  lookup "Retry-After" r3.headers `shouldSatisfy` (/= Nothing)
+```

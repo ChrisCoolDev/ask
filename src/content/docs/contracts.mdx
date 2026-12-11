@@ -1,0 +1,178 @@
+---
+title: Contracts & Typeclasses
+section: Digging Deeper
+description: Reference guide to Ask's typeclass contracts (Has, FromParam, ToSqlValue, FromSqlValue, FromSqlRow) and runtime Handle contracts (Logger, DbHandle, DbConnection, Middleware, ExceptionHandler).
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+In Laravel, "Contracts" are PHP interfaces that decouple framework behavior from concrete implementations so teams can swap backends or extend serialization cleanly. In Haskell, Ask separates extensibility into two sharp, idiomatic mechanisms:
+
+1. **Typeclass contracts** for pure data conversion and polymorphic capability lookup (`Has`, `FromParam`, `ToSqlValue`, `FromSqlValue`, `FromSqlRow`).
+2. **Runtime Handle records and function types** for stateful, effectful, or swappable components (`Logger`, `DbHandle`, `DbConnection`, `Middleware`, `ExceptionHandler`).
+
+Understanding this small, well-defined set of contracts lets you teach Ask about your custom domain types (`UUID`, `Money`, enums, validated newtypes) and plug custom infrastructure backends directly into `configureApp` without modifying a single line of Ask itself.
+
+## Capability Injection Contract: `Has` (`Ask.Core.DI`)
+
+`Ask.Core.DI` defines the compile-time dependency projection typeclass:
+
+```haskell
+class Has dep env where
+  getDep :: env -> dep
+```
+
+Every environment-polymorphic helper across Ask (`logInfo`, `logErrorFields`, `withDb`, `inTransaction`, `dbQuery`, `dbExecute`, `configRequired`, `requestLoggerMiddleware`) uses `Has dep env` rather than hardcoding `Container`:
+
+- **With `Container`**: `Ask.Core.Container` supplies `instance {-# OVERLAPPABLE #-} Typeable dep => Has dep Container`, so every `Has`-constrained helper works effortlessly inside `AppHandler` (`Request -> AskM Container Response`).
+- **With custom environments**: If you build a CLI daemon, background worker, or strictly typed microservice using a concrete record `data WorkerEnv = WorkerEnv { logger :: Logger, db :: DbHandle, cfg :: Config }`, define three one-line `Has` instances and reuse all of Ask's helpers with 100% compile-time checking.
+
+```haskell
+instance Has Logger WorkerEnv   where getDep = (.logger)
+instance Has DbHandle WorkerEnv where getDep = (.db)
+instance Has Config WorkerEnv   where getDep = (.cfg)
+```
+
+## HTTP Parameter Contract: `FromParam` (`Ask.Http.Request`)
+
+`FromParam` defines how URL path parameters (`:id`, `:slug`) and query string parameters (`?status=paid`) parse from raw `Text` into strongly typed Haskell values:
+
+```haskell
+class FromParam a where
+  parseParam :: Text -> Either Text a
+```
+
+Built-in instances cover `Text`, `String`, `Int`, `Int64`, `Integer`, and `Bool` (`"true"`, `"1"`, `"false"`, `"0"` case-insensitively). Implementing `FromParam` on your own domain types automatically unlocks `param`, `requireParam` (which aborts with `400 BAD_REQUEST` on `Left`), and `queryParamAs`:
+
+```haskell
+import Data.Text qualified as T
+import Data.UUID.Types (UUID)
+import Data.UUID.Types qualified as UUID
+
+newtype AccountId = AccountId { unAccountId :: UUID }
+  deriving stock (Eq, Ord, Show)
+
+instance FromParam AccountId where
+  parseParam raw = case UUID.fromText (T.strip raw) of
+    Just u  -> Right (AccountId u)
+    Nothing -> Left ("expected a valid UUID, got: " <> raw)
+```
+
+With that instance in place, `accountId <- requireParam @AccountId "accountId" req` parses and validates the UUID in a single line.
+
+## Database Codec Contracts (`Ask.Db.Types`)
+
+`Ask.Db.Types` defines three orthogonal typeclasses that bridge your Haskell domain types and Ask's dialect-neutral `SqlValue` / `SqlRow` layer:
+
+```haskell
+class ToSqlValue a where
+  toSqlValue :: a -> SqlValue
+
+class FromSqlValue a where
+  fromSqlValue :: SqlValue -> Either Text a
+
+class FromSqlRow a where
+  fromSqlRow :: SqlRow -> Either Text a
+```
+
+### Built-In Scalar Mappings
+
+Ask ships built-in `ToSqlValue` and `FromSqlValue` instances covering:
+
+- Integers: `Int`, `Int64`, `Integer` (`SqlInteger`)
+- Floating point and exact decimals: `Double` (`SqlDouble`), `Scientific` (`SqlNumeric`)
+- Text and binary: `Text`, `String` (`SqlText`), `BS.ByteString`, `BSL.ByteString` (`SqlBlob`)
+- Booleans: `Bool` (`SqlBool`, automatically mapped to `0`/`1` on SQLite and native `BOOLEAN` on PostgreSQL)
+- Temporal, identity, and JSON types: `UTCTime` (`SqlTimestamp`), `UUID` (`SqlUuid`), `Aeson.Value` (`SqlJson`)
+- Nullability: `Maybe a` (maps `Nothing` to `SqlNull` and `SqlNull` to `Right Nothing` for any `a` implementing the class)
+
+### Adding Custom Domain Enums and Newtypes
+
+Implementing `ToSqlValue` and `FromSqlValue` on domain types lets you pass them directly into `whereEq`, `whereIn`, `runInsert`, `runUpdate`, and `col`:
+
+```haskell
+data SubscriptionTier
+  = TierFree
+  | TierPro
+  | TierEnterprise
+  deriving stock (Eq, Ord, Show)
+
+instance ToSqlValue SubscriptionTier where
+  toSqlValue TierFree       = SqlText "free"
+  toSqlValue TierPro        = SqlText "pro"
+  toSqlValue TierEnterprise = SqlText "enterprise"
+
+instance FromSqlValue SubscriptionTier where
+  fromSqlValue (SqlText "free")       = Right TierFree
+  fromSqlValue (SqlText "pro")        = Right TierPro
+  fromSqlValue (SqlText "enterprise") = Right TierEnterprise
+  fromSqlValue other                  = Left ("invalid SubscriptionTier: " <> T.pack (show other))
+```
+
+Because `Maybe a` already has polymorphic instances, `Maybe SubscriptionTier` works automatically without extra boilerplate. For simple `newtype` wrappers around existing scalar types (such as `newtype Cents = Cents Int64`), `GeneralizedNewtypeDeriving` (`deriving newtype (ToSqlValue, FromSqlValue, FromParam, ToJSON, FromJSON)`) generates every instance in a single line!
+
+### Row Decoding Contract (`FromSqlRow`)
+
+Any record implementing `FromSqlRow` can be decoded automatically by `queryRows`, `queryOne`, `dbQuery`, `dbQueryOne`, `runSelect`, `runInsertReturning`, `paginate`, and `runPaginate`. Because `SqlRow` is an `O(1)`-indexed `Vector SqlValue`, composing `col 0 row`, `col 1 row`, etc. with `Applicative` style (`<$>` and `<*>`) is bounds-checked and fast:
+
+```haskell
+instance FromSqlRow InvoiceSummary where
+  fromSqlRow row =
+    InvoiceSummary
+      <$> col 0 row
+      <*> col 1 row
+      <*> col 2 row
+```
+
+## Runtime Handle Contracts
+
+Whenever an abstraction performs `IO`, holds connection pools or mutable state, or needs multiple runtime implementations (SQLite vs. PostgreSQL, `fast-logger` vs. `mkMemoryLogger`, production Stripe vs. test stub), Ask uses **Handle records** or **function types** instead of typeclasses.
+
+### `Logger` (`Ask.Core.Logger`)
+
+```haskell
+data Logger = Logger
+  { minLevel :: !LogLevel
+  , emit     :: LogEntry -> IO ()
+  , emitFast :: LogLevel -> Text -> [(Text, Value)] -> IO ()
+  }
+```
+
+Use `mkLogger :: LogLevel -> (LogEntry -> IO ()) -> Logger` to wrap any custom destination (file appender, syslog, OpenTelemetry exporter, or dual-write sink).
+
+### `DbHandle` and `DbConnection` (`Ask.Db.Connection`)
+
+```haskell
+data DbConnection = DbConnection
+  { dialect   :: !SqlDialect
+  , queryRaw  :: Text -> [SqlValue] -> IO [SqlRow]
+  , execRaw   :: Text -> [SqlValue] -> IO Int64
+  , execBatch :: Text -> IO ()
+  }
+
+data DbHandle = DbHandle
+  { dialect         :: !SqlDialect
+  , withConnection  :: forall a. (DbConnection -> IO a) -> IO a
+  , withTransaction :: forall a. (DbConnection -> IO a) -> IO a
+  , closeDb         :: IO ()
+  }
+```
+
+Both `ask-db-sqlite` and `ask-db-postgres` target this exact pair of records. Any third-party database driver (for example MySQL, MariaDB, or ClickHouse) can integrate cleanly with `useDatabase`, `QueryBuilder`, `Migration`, and `withBootedApp` simply by constructing a `DbHandle`.
+
+### `Middleware env` and `ExceptionHandler`
+
+- **`Middleware env`**: `type Middleware env = Handler env -> Handler env`, composing cleanly with `applyMiddlewares`, `addMiddleware`, `useMiddleware`, and `withMiddlewares`.
+- **`ExceptionHandler`**: `type ExceptionHandler = SomeException -> Response`, plugging directly into `useExceptionHandler` and `exceptionHandlerMiddleware`.
+
+## When to Choose a Typeclass vs. a Handle Record
+
+Keep this simple rule of thumb when designing your own application contracts:
+
+- **Use a Typeclass** when a type has **one canonical pure conversion** (`FromParam`, `ToSqlValue`, `FromSqlValue`, `FromSqlRow`, `ToJSON`, `FromJSON`) or a canonical projection (`Has dep env`).
+- **Use a Handle Record** when a component performs `IO`, manages resources, or can reasonably have **more than one implementation** at runtime (SQL vs. in-memory repository, live Stripe client vs. fake test client, STM cache vs. Redis cache, SMTP mailer vs. log mailer).
+
+<Callout variant="tip">
+  Planning to package your custom contract, middleware, or driver as a reusable Hackage library for other Ask projects? Read [Package Development](/docs/package-development) next.
+</Callout>

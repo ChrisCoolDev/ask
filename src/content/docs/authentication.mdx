@@ -1,0 +1,206 @@
+---
+title: Authentication & JWT
+section: Security
+description: Authenticate API requests using Ask's HS256 JWT implementation, custom Bearer token middleware, optional soft authentication, and refresh token rotation patterns.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Stateless APIs commonly authenticate callers via the HTTP `Authorization: Bearer <token>` header. Ask provides two clean, composable authentication primitives out of the box:
+
+- **`Ask.Http.Jwt`**: A built-in HS256 (HMAC-SHA256) JSON Web Token implementation (`JwtConfig`, `JwtClaims`, `signJwtHs256`, `verifyJwtHs256`, `jwtAuthMiddleware`) backed by `crypton` and `ram` constant-time byte comparison.
+- **`Ask.Http.Middleware.bearerAuthMiddleware`**: A generic Bearer authentication middleware for opaque database tokens, personal access tokens, API keys, or external OIDC/introspection verifiers.
+
+Both middlewares follow the exact same ergonomics: they extract the token via `bearerToken`, verify it, abort immediately with `401 UNAUTHORIZED` on failure, and attach the verified identity to `RequestAttributes` via `withAttribute` on success.
+
+## HS256 JWT Authentication
+
+### Configuring `JwtConfig`
+
+`JwtConfig` specifies the shared HMAC-SHA256 signing secret, an optional expected issuer (`iss`), and clock-skew leeway in seconds:
+
+```haskell
+data JwtConfig = JwtConfig
+  { secret        :: !BS.ByteString
+  , issuer        :: !(Maybe Text)
+  , leewaySeconds :: !Int
+  }
+```
+
+Calling `defaultJwtConfig secretBytes` initializes `issuer = Nothing` and `leewaySeconds = 30`. Load `JWT_SECRET` at boot inside `ContainerBuilder` so missing or weak secrets fail fast before Warp opens a listening socket:
+
+```haskell
+module MyApi.Auth.Config (registerJwtConfig) where
+
+import Ask
+import Control.Exception (throwIO)
+import Data.ByteString qualified as BS
+import Data.Text.Encoding qualified as TE
+
+registerJwtConfig :: ContainerBuilder ()
+registerJwtConfig = do
+  cfg       <- resolveIn @Config
+  rawSecret <- either (liftIO . throwIO) pure (getText "JWT_SECRET" cfg)
+  let secretBytes = TE.encodeUtf8 rawSecret
+  if BS.length secretBytes < 32
+    then liftIO (throwIO (ConfigError "JWT_SECRET must be at least 32 bytes long"))
+    else
+      singleton
+        (defaultJwtConfig secretBytes)
+          { issuer        = Just (getTextOr "APP_NAME" "my-api" cfg)
+          , leewaySeconds = 30
+          }
+```
+
+### Issuing Signed Tokens (`signJwtHs256`)
+
+After verifying a user's email and password (see [Hashing & Cryptography](/docs/hashing-and-crypto)), build a `JwtClaims` record and sign it with `signJwtHs256 :: BS.ByteString -> JwtClaims -> Text`:
+
+```haskell
+module MyApi.Auth.Tokens (issueAccessToken) where
+
+import Ask
+import Data.Aeson (Value (String))
+import Data.Int (Int64)
+import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Time.Clock.POSIX (getPOSIXTime)
+
+issueAccessToken :: JwtConfig -> Int64 -> Text -> IO Text
+issueAccessToken jwtCfg userId userRole = do
+  nowSec <- floor <$> getPOSIXTime
+  let claims =
+        JwtClaims
+          { subject   = T.pack (show userId)
+          , issuedAt  = nowSec
+          , expiresAt = nowSec + 900 -- 15-minute access token
+          , issuer    = jwtCfg.issuer
+          , custom    = Map.fromList [("role", String userRole)]
+          }
+  pure (signJwtHs256 jwtCfg.secret claims)
+```
+
+`signJwtHs256` encodes the fixed header `{"alg":"HS256","typ":"JWT"}` and the claims JSON with unpadded base64url, computes the HMAC-SHA256 digest over `<header>.<payload>`, and returns `<header>.<payload>.<signature>`. All keys in `claims.custom` other than the reserved standard fields (`sub`, `iat`, `exp`, `iss`) are merged cleanly into the top-level JWT payload JSON object.
+
+### Protecting Route Groups with `jwtAuthMiddleware`
+
+Apply `jwtAuthMiddleware jwtCfg` inside a `group` or `withMiddlewares` block in `Routes/Api.hs`. Inside any protected handler, call `requireAttribute @JwtClaims req` to retrieve the verified token claims:
+
+```haskell
+apiRoutes :: Container -> IO AppRoutes
+apiRoutes container = do
+  jwtCfg <- resolveDepIO @JwtConfig container
+  pure $
+    group "/api/v1" $ do
+      post "/auth/register" AuthController.register
+      post "/auth/login"    AuthController.login
+
+      group "/account" $ do
+        useMiddleware (jwtAuthMiddleware jwtCfg)
+        get "/me" $ \req -> do
+          claims <- requireAttribute @JwtClaims req
+          ok (object ["user_id" .= claims.subject, "claims" .= claims.custom])
+```
+
+Using `useRoutesWith apiRoutes` in `App.hs` lets you resolve `JwtConfig` once at boot time and pass it straight into `jwtAuthMiddleware` cleanly.
+
+### Cryptographic Verification Guarantees (`verifyJwtHs256`)
+
+Every incoming token passes through `verifyJwtHs256 :: JwtConfig -> UTCTime -> Text -> Either Text JwtClaims`, which enforces five strict security invariants in order:
+
+1. **Exact Segment and Base64URL Validation**: Rejects tokens that do not contain exactly three dot-separated segments or contain invalid base64url padding/characters.
+2. **Strict Algorithm Pinning (`HS256`)**: Decodes the header JSON and rejects any token whose `alg` is not `"HS256"`, preventing `"alg": "none"` and RSA-to-HMAC key-confusion attacks.
+3. **Constant-Time Signature Comparison**: Recomputes HMAC-SHA256 over the raw `<header>.<payload>` bytes and compares signatures via `Data.ByteArray.constEq`, eliminating timing side-channel leaks.
+4. **Expiration Enforcement with Leeway**: Rejects tokens where `nowSec > claims.expiresAt + max 0 cfg.leewaySeconds`.
+5. **Issuer Pinning (`iss`)**: When `cfg.issuer` is `Just expected`, requires `claims.issuer == Just expected`.
+
+On missing or non-Bearer headers, `jwtAuthMiddleware` aborts with HTTP `401` (`"Missing or invalid Authorization Bearer token"`). On expired, malformed, or tampered tokens, it aborts with HTTP `401` (`"Invalid or expired Bearer token"`).
+
+<Callout variant="warning">
+  JWT payloads are integrity-signed, not encrypted. Anyone who holds a JWT can base64-decode its claims. Never put passwords, secrets, or sensitive personal data inside `JwtClaims.custom`, and keep access token lifetimes short (10 to 30 minutes).
+</Callout>
+
+## Database-Backed Refresh Tokens and Instant Revocation
+
+Because pure JWTs are stateless, they cannot be revoked before `expiresAt` without consulting shared state. The standard production architecture pairs **short-lived HS256 JWT access tokens** (15 minutes) with **long-lived opaque refresh tokens** stored hashed in your database:
+
+1. On `POST /api/v1/auth/login`, verify the user's password hash, issue a 15-minute `JwtClaims` access token, generate 32 cryptographically random bytes for a refresh token, store `SHA-256(refreshToken)` in a `refresh_tokens` table (with `user_id`, `expires_at`, and `revoked_at`), and return both tokens.
+2. On `POST /api/v1/auth/refresh`, hash the incoming refresh token, verify inside `withDbTransaction` that the row exists, is unexpired, and has `revoked_at IS NULL`, mark the old row revoked, insert a rotated replacement token, and issue a fresh 15-minute JWT.
+3. On `POST /api/v1/auth/logout`, mark the user's refresh token (or all active tokens for that user) revoked immediately.
+
+This gives you zero-database-hit verification on 99% of API requests while retaining full session revocation and logout control.
+
+## Custom Bearer Token Authentication (`bearerAuthMiddleware`)
+
+If your API authenticates callers with opaque API keys, personal access tokens (`pat_...`), database session tokens, or a custom token validator, build your middleware with `bearerAuthMiddleware`:
+
+```haskell
+bearerAuthMiddleware ::
+  Typeable user =>
+  (Text -> AskM env (Maybe user)) ->
+  Middleware env
+```
+
+Because the verification callback runs in `AskM env`, it can resolve services, query PostgreSQL/SQLite, or check an STM cache directly:
+
+```haskell
+data ApiPrincipal = ApiPrincipal
+  { userId :: !Int64
+  , email  :: !Text
+  , scopes :: ![Text]
+  }
+  deriving stock (Eq, Show)
+
+apiKeyAuthMiddleware :: AppMiddleware
+apiKeyAuthMiddleware =
+  bearerAuthMiddleware $ \rawToken -> do
+    tokenSvc <- resolve @ApiTokenService
+    liftIO (tokenSvc.authenticateByHash rawToken)
+```
+
+When `authenticateByHash` returns `Just principal`, `bearerAuthMiddleware` stores `principal` via `withAttribute principal req` and invokes the downstream handler. Controllers retrieve the verified identity via `requireAttribute @ApiPrincipal req`.
+
+### Always Store Hashed API Tokens
+
+Never store plaintext personal access tokens in your database. Generate 32 random bytes, return the base64url token to the user **once** at creation time, store only `SHA-256(rawToken)` in the `api_tokens` table, and query by `SHA-256(incomingToken)` inside `authenticateByHash`.
+
+## Optional (Soft) Authentication
+
+Public catalog or feed endpoints often serve anonymous callers normally while adding personalized fields (such as `"bookmarked": true`) when a valid Bearer token is present. Do not wrap such routes in `jwtAuthMiddleware` (which aborts anonymous requests with `401`). Instead, write a lightweight optional-auth middleware:
+
+```haskell
+optionalJwtMiddleware :: JwtConfig -> AppMiddleware
+optionalJwtMiddleware jwtCfg next req = case bearerToken req of
+  Nothing -> next req
+  Just tok -> do
+    now <- liftIO getCurrentTime
+    case verifyJwtHs256 jwtCfg now tok of
+      Left _       -> next req
+      Right claims -> next (withAttribute claims req)
+```
+
+Inside the controller, use `attribute @JwtClaims req` (which returns `Maybe JwtClaims`) rather than `requireAttribute`:
+
+```haskell
+showArticle :: AppHandler
+showArticle req = do
+  articleId <- requireParam @Int64 "id" req
+  let mViewer = attribute @JwtClaims req
+  svc <- resolve @ArticleService
+  liftIO (svc.getArticleForViewer articleId (fmap (.subject) mViewer))
+    >>= orAbortNotFound "Article not found"
+    >>= ok
+```
+
+## Testing Authenticated Endpoints
+
+Because `signJwtHs256` is a pure function and `withAttribute` modifies a `Request` purely, testing authenticated handlers is effortless:
+
+- **In HTTP integration tests (`Network.Wai.Test`)**: Generate a valid token with `signJwtHs256 testJwtCfg.secret testClaims` and pass `("Authorization", "Bearer " <> TE.encodeUtf8 token)` in the request headers. Also test expired tokens (`expiresAt = nowSec - 120`), wrong signing secrets, and missing headers to verify `401` responses.
+- **In pure handler unit tests**: Attach `withAttribute testClaims (emptyRequest GET "/api/v1/account/me")` directly without needing to sign or parse a JWT string.
+
+<Callout variant="tip">
+  Once a caller is authenticated, continue to [Authorization](/docs/authorization) to implement role guards, scope checks, and pure resource ownership policies, and [Hashing & Cryptography](/docs/hashing-and-crypto) for Argon2/scrypt password hashing.
+</Callout>

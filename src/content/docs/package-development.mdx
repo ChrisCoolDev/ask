@@ -1,0 +1,192 @@
+---
+title: Package Development
+section: Digging Deeper
+description: Design, structure, test, and publish reusable Ask extension packages and ServiceProviders on Hackage using minimal dependency bounds and Handle conventions.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Ask's modular Hackage ecosystem and `ServiceProvider` record make it natural to build reusable extension libraries, whether for sharing internal infrastructure across your company's microservices (authentication, audit logging, multi-tenant middleware, metrics) or publishing open-source Ask packages on Hackage (an ORM like Recall, Redis cache drivers, webhook verifiers, or OAuth providers).
+
+This guide covers dependency selection, Handle and `ServiceProvider` design, module naming conventions, Cabal 3.0 `reexported-modules`, end-to-end integration testing, and Hackage release checklists.
+
+## Choosing the Narrowest Possible Dependencies
+
+Resist depending on the entire umbrella `ask` package when your library only extends a lower layer. Depending on the narrowest core packages reduces compile times for consumers and allows non-Ask projects to reuse your package cleanly:
+
+| Extension Category | Recommended `build-depends` |
+| --- | --- |
+| Validation rules, custom `Logger` sinks, config loaders | `ask-core >= 0.1 && < 0.2`, `ask-validation >= 0.1 && < 0.2` |
+| Custom HTTP middlewares, auth strategies, response helpers | `ask-core >= 0.1 && < 0.2`, `ask-http >= 0.1 && < 0.2` |
+| Database drivers, ORM layers, query helpers | `ask-core >= 0.1 && < 0.2`, `ask-db >= 0.1 && < 0.2` |
+| Full vertical feature bundles exporting `ServiceProvider` | `ask >= 0.1 && < 0.2` |
+
+Using the PVP-compliant `>= 0.1 && < 0.2` bound guarantees your package compiles smoothly across all additive `0.1.x` minor releases of Ask without requiring frequent Hackage revisions.
+
+## Designing an Idiomatic Ask Package
+
+To make your package feel completely native to Ask developers, follow four proven design conventions:
+
+1. **Expose a clear Handle record**: Represent stateful or effectful capabilities (`MetricsHandle`, `RedisCache`, `MailerHandle`) as a plain record of `IO` functions alongside both a production constructor and a pure/in-memory test constructor (`mkNoopMetrics`, `mkInMemoryMailer`).
+2. **Read configuration from `Ask.Core.Config`**: Always accept `Config` (using `getText`, `getTextOr`, `getIntOr`, `getBoolOr`) instead of calling `System.Environment.lookupEnv` directly. This lets host applications configure your package via `.env` and override settings cleanly in tests with `configFromList`.
+3. **Avoid raw primitive container bindings**: Wrap your package's configuration in a dedicated data type (for example `MetricsConfig`, never bare `Text` or `Int`) before calling `singleton`.
+4. **Export both low-level functions and a one-line `ServiceProvider`**: Power users can wire your Handle manually inside `ContainerBuilder`, while most users simply call `registerProvider myPkgProvider` inside `configureApp`.
+
+### Complete Example: An `ask-metrics` Extension Package
+
+```haskell
+module Ask.Metrics
+  ( MetricsConfig (..)
+  , defaultMetricsConfig
+  , MetricsHandle (..)
+  , newMetricsHandle
+  , mkNoopMetricsHandle
+  , metricsMiddleware
+  , metricsProvider
+  , metricsProviderWith
+  ) where
+
+import Ask
+import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVarIO)
+import Data.Aeson (object, (.=))
+import Data.Int (Int64)
+import Data.Text (Text)
+
+data MetricsConfig = MetricsConfig
+  { endpointPath :: !Text
+  }
+  deriving stock (Eq, Show)
+
+defaultMetricsConfig :: MetricsConfig
+defaultMetricsConfig =
+  MetricsConfig
+    { endpointPath = "/metrics"
+    }
+
+data MetricsHandle = MetricsHandle
+  { incRequests :: IO ()
+  , getRequests :: IO Int64
+  }
+
+newMetricsHandle :: IO MetricsHandle
+newMetricsHandle = do
+  counter <- newTVarIO (0 :: Int64)
+  pure
+    MetricsHandle
+      { incRequests = atomically (modifyTVar' counter (+ 1))
+      , getRequests = readTVarIO counter
+      }
+
+mkNoopMetricsHandle :: MetricsHandle
+mkNoopMetricsHandle =
+  MetricsHandle
+    { incRequests = pure ()
+    , getRequests = pure 0
+    }
+
+metricsMiddleware :: AppMiddleware
+metricsMiddleware next req = do
+  m <- resolve @MetricsHandle
+  liftIO m.incRequests
+  next req
+
+metricsProvider :: ServiceProvider
+metricsProvider = metricsProviderWith defaultMetricsConfig
+
+metricsProviderWith :: MetricsConfig -> ServiceProvider
+metricsProviderWith mCfg =
+  (emptyProvider "ask-metrics")
+    { register = do
+        singleton mCfg
+        handle <- liftIO newMetricsHandle
+        singleton handle
+    , routes =
+        get mCfg.endpointPath $ \_req -> do
+          m <- resolve @MetricsHandle
+          total <- liftIO m.getRequests
+          ok (object ["requests_total" .= total])
+    }
+```
+
+### Consumer Ergonomics
+
+Host applications adopt the entire package in two lines inside `App.hs`:
+
+```haskell
+app :: AskApp
+app = configureApp $ do
+  registerProvider metricsProvider
+  addMiddleware metricsMiddleware
+  ...
+```
+
+## Writing Polymorphic Helpers with `Has`
+
+Whenever your package exports `AskM` helpers (for example `recordMetric :: Has MetricsHandle env => Text -> AskM env ()`), constrain the environment with `Has MetricsHandle env` instead of hardcoding `App` (`AskM Container`):
+
+```haskell
+incRequestCounter :: Has MetricsHandle env => AskM env ()
+incRequestCounter = do
+  m <- inject @MetricsHandle
+  liftIO m.incRequests
+```
+
+Because `Container` provides `Typeable dep => Has dep Container`, `incRequestCounter` works automatically inside standard `AppHandler` controllers **and** inside custom compile-time environments (`WorkerEnv`) that define `instance Has MetricsHandle WorkerEnv`.
+
+## Module Namespacing and Cabal 3.0 `reexported-modules`
+
+Place third-party modules under a distinct sub-namespace such as `Ask.<PackageName>` (for example `Ask.Metrics`, `Ask.Redis`, or `Ask.Recall`). If your API exports short verbs that commonly clash with `Prelude` (`all`, `find`, `delete`, `filter`, `update`), design the module for clean qualified imports (`import Ask.Recall qualified as Recall`) and document that convention prominently in your Haddock module header.
+
+If you maintain a suite of internal packages and want to expose them through a single umbrella package without forcing users to manage multiple `build-depends` entries, use Cabal 3.0's `reexported-modules:` stanza so modules like `Ask.Recall` stay cleanly opt-in via explicit import without cluttering `import Ask`:
+
+```ini
+library
+  build-depends:
+    ask-recall >= 0.1 && < 0.2
+  reexported-modules:
+    Ask.Recall
+```
+
+## Testing Your Package End to End
+
+Test both your pure Handle logic and your `ServiceProvider` integration against a genuine booted `AskApp` using `withBootedAppWith`, `configFromList`, `mkNoopLogger`, and `Network.Wai.Test`:
+
+```haskell
+module Main (main) where
+
+import Ask
+import Ask.Metrics (metricsMiddleware, metricsProvider)
+import Network.HTTP.Types qualified as HT
+import Network.Wai.Test (SRequest (..), defaultRequest, runSession, setPath, simpleBody, simpleStatus, srequest)
+import Test.Hspec
+
+main :: IO ()
+main = hspec $ describe "Ask.Metrics" $ do
+  it "increments request count and exposes JSON on /metrics" $ do
+    let testApp = configureApp $ do
+          disableAutoMigrations
+          registerProvider metricsProvider
+          addMiddleware metricsMiddleware
+          useRoutes (get "/ping" (\_ -> text 200 "pong"))
+
+    withBootedAppWith testApp emptyConfig mkNoopLogger $ \booted ->
+      runSession
+        ( do
+            _ <- srequest (SRequest (setPath defaultRequest "/ping") "")
+            _ <- srequest (SRequest (setPath defaultRequest "/ping") "")
+            res <- srequest (SRequest (setPath defaultRequest "/metrics") "")
+            liftIO $ HT.statusCode (simpleStatus res) `shouldBe` 200
+            liftIO $ simpleBody res `shouldBe` "{\"requests_total\":3}"
+        )
+        booted.waiApp
+```
+
+## Pre-Release Hackage Checklist
+
+Before publishing an Ask extension package to Hackage:
+
+1. **Match Ask's strict warning flags**: Enable `GHC2021` plus `-Wall -Wcompat -Wincomplete-uni-patterns -Wincomplete-record-updates -Wredundant-constraints` in `common warnings`.
+2. **Verify Haddock documentation builds cleanly**: Run `cabal haddock --haddock-for-hackage` and check for broken module links or missing export docs.
+3. **Verify source tarball integrity**: Run `cabal sdist` and test building from the unpacked tarball (`cabal build all && cabal test all`) to confirm no test fixtures or migration files were omitted from `extra-source-files`.
+4. **Declare exact PVP bounds**: Ensure every dependency in `build-depends` has both lower and upper bounds (`>= ... && < ...`) and verify with `cabal check`.

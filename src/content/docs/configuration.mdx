@@ -1,0 +1,187 @@
+---
+title: Configuration
+section: Getting Started
+description: Deep guide to Ask application configuration, AppBuilder defaults, .env loading, precedence rules, and typed Config readers.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Ask divides configuration cleanly into two complementary parts. Structural application configuration, such as your service providers, middleware pipeline, database driver choice, exception handler, and routes, is declared in Haskell inside `src/<Namespace>/App.hs` using `configureApp`. Environment-specific runtime settings, such as bind addresses, ports, database connection URLs, debug flags, and API secrets, are loaded at boot from `.env` files and process environment variables via `Ask.Core.Config`.
+
+Keeping structural wiring type-checked in Haskell while delegating deployment values to environment variables lets the exact same compiled binary run unmodified across your local machine, staging environment, and production cluster.
+
+## Application Configuration
+
+Every Ask application defines an `AskApp` value constructed by passing an `AppBuilder ()` block to `configureApp`. Internally, `configureApp` starts from `defaultAskApp` and applies each builder combinator in order.
+
+```haskell
+module BooksApi.App (app) where
+
+import Ask
+import Ask.Db.Sqlite (sqliteFromEnv)
+import BooksApi.Providers.AppServiceProvider (appProviders)
+import BooksApi.Routes.Api (apiRoutes)
+
+app :: AskApp
+app = configureApp $ do
+  useAppName "BooksApi"
+  useDefaultPort 8080
+  useHost "0.0.0.0"
+  useMaxBodyBytes (2 * 1024 * 1024)
+  useRequestTimeout 30
+  useGracefulShutdownTimeout 15
+  useLogFormat LogText
+  useLogLevel Info
+  useDatabase (sqliteFromEnv "books.sqlite3")
+  useMigrationsDir "migrations"
+  register appProviders
+  useRoutes apiRoutes
+```
+
+### Server and HTTP Combinators
+
+`useAppName` sets the display name logged in Ask's startup banner (`Ask (BooksApi) listening on ...`), defaulting to `"Ask"`. `useDefaultPort` configures the default TCP port (`8080`), while `useHost` controls the Warp host preference string (`"*"` by default, or `"127.0.0.1"` / `"0.0.0.0"`).
+
+To protect your application against oversized payloads and slow clients, `useMaxBodyBytes` configures the default buffered body ceiling (`1048576` bytes, or 1 MiB), `useRequestTimeout` configures Warp's per-connection timeout (`30` seconds), and `useGracefulShutdownTimeout` sets how long Warp waits for in-flight requests to drain on `SIGTERM` or `SIGINT` (`15` seconds). If you prefer modifying multiple server fields at once, `useServerConfig :: (ServerConfig -> ServerConfig) -> AppBuilder ()` gives direct access to the underlying `ServerConfig` record.
+
+Finally, `useExceptionHandler` installs a custom `ExceptionHandler` in place of `defaultExceptionHandler`, `useMiddlewares` replaces the global middleware stack (`defaultMiddlewares`), and `addMiddleware` appends a middleware to the end of the existing stack.
+
+### Logging Combinators
+
+`useLogFormat` chooses between human-readable `LogText` and structured single-line `LogJson`. `useLogLevel` sets the minimum severity threshold (`Debug`, `Info`, `Warn`, or `Error`). Both settings act as defaults that can still be overridden at deploy time by `LOG_FORMAT` and `LOG_LEVEL` environment variables.
+
+### Database, Providers, and Routing Combinators
+
+`useDatabase` accepts a `Config -> IO DbHandle` opener (such as `sqliteFromEnv "app.sqlite3"` or `postgresFromEnv "postgres://..."`). Ask opens the database inside `bracket` so connection pools and SQLite handles always close cleanly when the process exits. `useMigrationsDir` overrides the default `"migrations"` directory, and `disableAutoMigrations` skips automatic migration execution during boot.
+
+To wire your domain services, use `register` for a single `ContainerBuilder ()`, or `registerProvider` and `registerProviders` for modular `ServiceProvider` records. Call `requireDependency @MyService` to guarantee that required types are present in the container at boot time. Routes are attached with `useRoutes` or with boot-time zero-lookup factories via `useRoutesWith`.
+
+## Environment Configuration
+
+It is often helpful to have different configuration values depending on the environment where the application is running. For example, you will typically want `APP_DEBUG=true`, `LOG_FORMAT=text`, and a local SQLite database on your laptop, while running `APP_DEBUG=false`, `LOG_FORMAT=json`, and a pooled PostgreSQL cluster in production.
+
+When `runApp` or `withBootedApp` starts, Ask calls `loadConfig`, which looks for a `.env` file in the current working directory. If `.env` does not exist, Ask does not fail; it simply proceeds with the operating system's process environment. If `.env` does exist, Ask parses it with `parseDotEnv` and merges the entries with `System.Environment.getEnvironment` using `Map.union procEnv fileEnv`.
+
+<Callout variant="note">
+  Because `procEnv` is on the left side of `Map.union`, **process environment variables always take precedence over `.env` values**. In containers, CI pipelines, and cloud platforms, you can inject environment variables directly without shipping a `.env` file at all.
+</Callout>
+
+### DotEnv File Syntax
+
+Ask's built-in `.env` parser (`parseDotEnv`) requires no external dependencies and supports the conventions developers expect from `.env` files:
+
+- Empty lines and lines beginning with `#` are ignored.
+- Optional shell `export ` prefixes (such as `export APP_PORT=9000`) are stripped automatically.
+- Values enclosed in double quotes (`"..."`) or single quotes (`'...'`) preserve inner whitespace and `#` characters.
+- Unquoted values have surrounding whitespace trimmed and trailing inline `# comments` stripped.
+
+```dotenv
+# Application server settings
+APP_HOST=127.0.0.1
+APP_PORT=8080
+APP_DEBUG=true
+
+# Logging
+LOG_FORMAT=text
+LOG_LEVEL=debug
+
+# Custom application secrets
+JWT_SECRET="replace-with-a-long-random-secret"
+MAIL_FROM=noreply@example.com # inline comment stripped automatically
+```
+
+### Built-In Environment Variables
+
+During boot, `withBootedAppWith` and `withBootedApp` inspect a well-defined set of environment variables. Whenever one of these variables is present, it overrides the corresponding default specified in `configureApp`.
+
+| Variable | Type | Default | Description |
+| --- | --- | --- | --- |
+| `APP_HOST` | `String` | `"*"` | Host interface passed to Warp (`"127.0.0.1"`, `"0.0.0.0"`, `"*"`). |
+| `APP_PORT` | `Int` | `8080` | TCP port passed to Warp. |
+| `APP_DEBUG` | `Bool` | `false` | Exposes raw exception details in HTTP `500` payloads and defaults log level to `Debug`. |
+| `MAX_BODY_BYTES` | `Int` | `1048576` | Default maximum request body size in bytes for buffered readers. |
+| `REQUEST_TIMEOUT_SECONDS` | `Int` | `30` | Warp connection timeout in seconds. |
+| `GRACEFUL_SHUTDOWN_TIMEOUT` | `Int` | `15` | Graceful shutdown wait window in seconds on `SIGTERM` or `SIGINT`. |
+| `LOG_FORMAT` | `Text` | `"text"` | `"json"` selects `LogJson`; any other value selects `LogText`. |
+| `LOG_LEVEL` | `Text` | `"info"` (`"debug"` when debug is on) | `"debug"`, `"info"`, `"warn"` / `"warning"`, or `"error"` (case-insensitive). |
+| `DB_PATH` | `FilePath` | fallback in `sqliteFromEnv` | File path for SQLite databases opened with `sqliteFromEnv`. |
+| `DATABASE_URL` | `Text` | fallback in `postgresFromEnv` | PostgreSQL connection URI or libpq string read by `postgresFromEnv`. |
+| `DB_POOL_SIZE` | `Int` | `16` | Maximum pooled PostgreSQL connections. |
+| `DB_POOL_IDLE_TIMEOUT` | `Int` | `60` | Idle PostgreSQL connection timeout in seconds. |
+| `DB_CONNECT_TIMEOUT` | `Int` | `10` | PostgreSQL connection timeout in seconds. |
+
+## Retrieving Custom Configuration Values
+
+At boot, Ask automatically registers the loaded `Config` value into the `Container` before any `ServiceProvider` runs. You can inspect `Config` either purely inside `ContainerBuilder` or monadically inside `AskM`.
+
+### Pure Typed Getters
+
+`Ask.Core.Config` exposes typed getters that return `Either ConfigError a` (`MissingKey Text` or `InvalidValue Text Text Text`):
+
+```haskell
+lookupEnv :: Text -> Config -> Maybe Text
+getText   :: Text -> Config -> Either ConfigError Text
+getTextOr :: Text -> Text -> Config -> Text
+getInt    :: Text -> Config -> Either ConfigError Int
+getIntOr  :: Text -> Int -> Config -> Either ConfigError Int
+getBool   :: Text -> Config -> Either ConfigError Bool
+getBoolOr :: Text -> Bool -> Config -> Either ConfigError Bool
+```
+
+Boolean parsing accepts `"true"`, `"1"`, `"yes"`, and `"on"` as `True`, and `"false"`, `"0"`, `"no"`, and `"off"` as `False` (case-insensitive, with surrounding whitespace trimmed).
+
+Notice an important safety guarantee in `getIntOr` and `getBoolOr`: if the key is absent from `Config`, they return your default value cleanly. However, if the key **is** present with an invalid value (such as `APP_PORT=eighty`), they return `Left (InvalidValue ...)` rather than silently falling back to the default. This prevents subtle production misconfigurations caused by typos.
+
+### Reading Configuration in Service Providers
+
+The recommended pattern for custom settings is to resolve `Config` once inside your `ServiceProvider`, validate all required keys at boot time, and register a strongly typed configuration record or initialized client handle into the `Container`:
+
+```haskell
+data StripeConfig = StripeConfig
+  { secretKey     :: !Text
+  , webhookSecret :: !Text
+  , timeoutSecs   :: !Int
+  }
+
+registerStripeConfig :: ContainerBuilder ()
+registerStripeConfig = do
+  cfg <- resolveIn @Config
+  secret <- either (liftIO . throwIO) pure (getText "STRIPE_SECRET_KEY" cfg)
+  hook   <- either (liftIO . throwIO) pure (getText "STRIPE_WEBHOOK_SECRET" cfg)
+  tout   <- either (liftIO . throwIO) pure (getIntOr "STRIPE_TIMEOUT_SECONDS" 15 cfg)
+  singleton (StripeConfig secret hook tout)
+```
+
+### Reading Configuration Inside Handlers (`configRequired`)
+
+Inside any `AskM env` computation with `Has Config env` (including every `AppHandler`), `configRequired` reads `Config` via `inject @Config`, runs your getter, and throws `ConfigError` on failure:
+
+```haskell
+webhookHandler :: AppHandler
+webhookHandler req = do
+  secret <- configRequired (getText "WEBHOOK_SECRET")
+  ...
+```
+
+## Debug Mode
+
+The `APP_DEBUG` setting controls two behaviors across Ask. First, when `APP_DEBUG=true` and `LOG_LEVEL` is not explicitly set, Ask lowers the default log threshold from `Info` to `Debug` so debug messages appear immediately in your terminal. Second, `defaultExceptionHandler` uses `debugMode` to decide whether uncaught unexpected exceptions include their raw `displayException` text inside the `"details"` field of `500 INTERNAL_SERVER_ERROR` JSON responses.
+
+<Callout variant="warning">
+  In production, `APP_DEBUG` should always be `false`. Leaving debug mode enabled in a live environment risks leaking SQL queries, file paths, or internal stack context to external HTTP clients.
+</Callout>
+
+## Synthetic Configuration for Tests
+
+When writing unit or integration tests, you should never mutate global OS environment variables or rely on a local `.env` file. Instead, construct deterministic `Config` values directly with `emptyConfig`, `configFromList`, `configFromMap`, or `loadConfigFromFile`:
+
+```haskell
+let testCfg = configFromList
+      [ ("APP_DEBUG", "true")
+      , ("JWT_SECRET", "unit-test-secret")
+      , ("MAX_BODY_BYTES", "4096")
+      ]
+```
+
+Pass `testCfg` straight into `withBootedAppWith` to test how your application behaves under different runtime settings in complete isolation.

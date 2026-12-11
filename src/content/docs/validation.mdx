@@ -1,0 +1,192 @@
+---
+title: Validation
+section: The Basics
+description: Validate incoming payloads with applicative error accumulation, nested fields, built-in rules, custom predicates, and HTTP 422 responses.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Ask provides a dedicated, zero-magic validation library in `ask-validation` (`Ask.Validation`). In typical Haskell code using `Either`, validation stops at the very first failing field, forcing API consumers and frontend forms to resubmit repeatedly to discover every error.
+
+`ask-validation` avoids this by using an **Applicative** `Validation err a` type rather than a `Monad`. When two failing validations are combined with `(<*>)`, their `ValidationErrors` maps merge via `Semigroup` (`Map.unionWith (<>)`). Every field in your DTO is checked in a single pass, and all errors across every field are returned together in one structured HTTP `422` response.
+
+## Quickstart: Writing Your First Validator
+
+Define your request DTO with `FromJSON` and write a pure validator function returning `Validation ValidationErrors CreateBookInput`:
+
+```haskell
+module BooksApi.Domain.Book
+  ( CreateBookInput (..)
+  , PublisherInput (..)
+  , validateCreateBook
+  ) where
+
+import Ask
+import Data.Aeson (FromJSON)
+import Data.Text (Text)
+import GHC.Generics (Generic)
+
+data PublisherInput = PublisherInput
+  { name  :: !Text
+  , email :: !Text
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+data CreateBookInput = CreateBookInput
+  { title     :: !Text
+  , pages     :: !Int
+  , tags      :: ![Text]
+  , summary   :: !(Maybe Text)
+  , publisher :: !PublisherInput
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+validateCreateBook :: CreateBookInput -> Validation ValidationErrors CreateBookInput
+validateCreateBook raw =
+  CreateBookInput
+    <$> field "title" [notBlank, lengthBetween 2 140] raw.title
+    <*> field "pages" [positive, maxValue 5000] raw.pages
+    <*> field "tags" [nonEmptyList, maxItems 5] raw.tags
+    <*> optionalField "summary" [maxLength 500] raw.summary
+    <*> nested "publisher"
+          ( PublisherInput
+              <$> field "name" [notBlank, minLength 2] raw.publisher.name
+              <*> field "email" [notBlank, email] raw.publisher.email
+          )
+```
+
+### Executing Validation in Controllers
+
+Inside your controller, pass the validator function to `validatedJsonBody`:
+
+```haskell
+store :: AppHandler
+store req = do
+  payload <- validatedJsonBody validateCreateBook req
+  svc     <- resolve @BookService
+  book    <- liftIO (svc.createBook payload)
+  created book
+```
+
+`validatedJsonBody` decodes the JSON body first (aborting with `400 BAD_REQUEST` if the JSON syntax or schema is malformed) and then passes the decoded value to `validateOrAbort`. If validation succeeds, you receive the validated value; if it fails, Ask immediately aborts with HTTP `422`:
+
+```json
+{
+  "status": 422,
+  "code": "UNPROCESSABLE_ENTITY",
+  "message": "Validation failed",
+  "details": {
+    "title": ["must not be blank", "must be at least 2 characters"],
+    "pages": ["must be greater than 0"],
+    "publisher.email": ["must be a valid email address"]
+  }
+}
+```
+
+### Customizing the Top-Level 422 Message
+
+If you already decoded a payload (or assembled input from query parameters and headers) and want to run validation inside `AskM`, use `validateOrAbort` or `validateOrAbortWith`:
+
+```haskell
+validInput <- validateOrAbortWith "Registration details are invalid" (validateSignup raw)
+```
+
+## Validating Optional, Required, and Nested Fields
+
+`Ask.Validation.Runner` provides four composable field runners:
+
+### `field`
+
+`field :: Text -> [Rule a] -> a -> Validation ValidationErrors a` combines all rules in the list using `mconcat`, runs them against the value, and collects every failure message under the given field name.
+
+### `requiredField`
+
+`requiredField :: Text -> [Rule a] -> Maybe a -> Validation ValidationErrors a` unwraps a `Maybe a` field into a non-optional `a`. If the input is `Nothing`, it fails with `"is required"` under that field name; if `Just val`, it validates `val` against all supplied rules. This is particularly helpful when your raw JSON DTO uses `Maybe` fields so missing keys produce friendly HTTP `422` field errors instead of a generic Aeson `400` decode error.
+
+### `optionalField`
+
+`optionalField :: Text -> [Rule a] -> Maybe a -> Validation ValidationErrors (Maybe a)` succeeds immediately with `Nothing` when a field is omitted or `null`, and applies the supplied rules whenever `Just val` is present.
+
+This makes partial `PATCH` endpoints clean and expressive:
+
+```haskell
+data UpdateBookInput = UpdateBookInput
+  { title   :: !(Maybe Text)
+  , pages   :: !(Maybe Int)
+  , summary :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass (FromJSON)
+
+validateUpdateBook :: UpdateBookInput -> Validation ValidationErrors UpdateBookInput
+validateUpdateBook raw =
+  UpdateBookInput
+    <$> optionalField "title" [notBlank, lengthBetween 2 140] raw.title
+    <*> optionalField "pages" [positive, maxValue 5000] raw.pages
+    <*> optionalField "summary" [maxLength 500] raw.summary
+```
+
+### `nested`
+
+`nested :: Text -> Validation ValidationErrors a -> Validation ValidationErrors a` prefixes every error key inside a sub-validation with `"<prefix>."` using `prefixErrors`. Nested blocks compose to arbitrary depth (for example `nested "order" (nested "shipping" ...)` produces keys like `"order.shipping.zip_code"`).
+
+## Available Validation Rules
+
+All built-in rules live in `Ask.Validation.Rules` and are re-exported by `Ask`.
+
+### Text Rules
+
+- `notBlank :: Rule Text`: requires `not . T.null . T.strip`, failing with `"must not be blank"`.
+- `minLength :: Int -> Rule Text`: requires `T.length txt >= n`, failing with `"must be at least <n> characters"`.
+- `maxLength :: Int -> Rule Text`: requires `T.length txt <= n`, failing with `"must be at most <n> characters"`.
+- `lengthBetween :: Int -> Int -> Rule Text`: combines `minLength lo <> maxLength hi` (inclusive).
+- `email :: Rule Text`: pragmatic email address validator disallowing whitespace, empty segments, leading/trailing dots, consecutive `..`, and TLDs shorter than 2 characters, failing with `"must be a valid email address"`.
+- `startsWith :: Text -> Rule Text` and `endsWith :: Text -> Rule Text`: validate prefix or suffix requirements.
+
+### Numeric and Ordered Rules
+
+- `minValue :: (Ord a, Show a) => a -> Rule a`: requires `>= lo`.
+- `maxValue :: (Ord a, Show a) => a -> Rule a`: requires `<= hi`.
+- `between :: (Ord a, Show a) => a -> a -> Rule a`: combines `minValue lo <> maxValue hi` (inclusive).
+- `positive :: (Ord a, Num a) => Rule a`: requires `> 0`, failing with `"must be greater than 0"`.
+- `nonNegative :: (Ord a, Num a) => Rule a`: requires `>= 0`, failing with `"must be at least 0"`.
+
+### Membership and Collection Rules
+
+- `oneOf :: (Eq a, Show a) => [a] -> Rule a`: requires membership in the allowed list, listing valid values in the error message.
+- `nonEmptyList :: Rule [a]`: requires `not . null`, failing with `"must not be empty"`.
+- `minItems :: Int -> Rule [a]` and `maxItems :: Int -> Rule [a]`: bound list lengths inclusively.
+
+## Writing Custom Rules
+
+Because `Rule a` is simply `newtype Rule a = Rule { runRule :: a -> [Text] }` with `Semigroup` and `Monoid` instances, rules compose cleanly with `<>`. Build new rules from any predicate with `custom`, and override default error messages on existing or composed rules with `withMessage`:
+
+```haskell
+import Data.Char (isAsciiLower, isDigit)
+import Data.Text qualified as T
+
+slugRule :: Rule Text
+slugRule =
+  withMessage "must contain only lowercase letters, numbers, and hyphens" $
+    notBlank <> custom (T.all (\c -> isAsciiLower c || isDigit c || c == '-')) "invalid slug"
+```
+
+Notice how `withMessage` collapses any non-empty list of failures from the inner rule into a single clean message while leaving valid inputs untouched.
+
+## Inspecting `Validation` Results in Unit Tests
+
+Because validators are pure functions, you can test every edge case directly in Hspec using the helpers exported by `Ask.Validation.Types`:
+
+- `isSuccess` / `isFailure :: Validation err a -> Bool`
+- `validationToEither :: Validation err a -> Either err a` and `eitherToValidation :: Either err a -> Validation err a`
+- `hasErrors :: ValidationErrors -> Bool`
+- `errorsFor :: Text -> ValidationErrors -> [Text]`
+- `fieldError :: Text -> Text -> ValidationErrors` and `fieldErrorsList :: Text -> [Text] -> ValidationErrors`
+- `mapErrors` and `bimapValidation`
+
+<Callout variant="tip">
+  Validators do not have to return the same type they accept. Because `Validation ValidationErrors` is an `Applicative`, your validator can parse and transform raw DTOs (for example trimming strings or converting a raw `Text` status into a sum type) directly into a clean, validated domain command type.
+</Callout>

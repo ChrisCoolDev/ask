@@ -1,0 +1,208 @@
+---
+title: Logging
+section: The Basics
+description: Configure non-blocking fast-logger output in text or JSON format, emit structured log fields, customize request logging, build custom sinks, and assert logs in tests.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Observability is critical once an API leaves your laptop and serves real traffic. Ask ships with a structured, Handle-based logging subsystem in `Ask.Core.Logger` powered by `fast-logger`, designed to deliver both clean human-readable terminal logs during local development and zero-overhead structured JSON logs for production log aggregators.
+
+Every `AskApp` booted via `runApp` or `withBootedApp` automatically initializes a non-blocking stdout `Logger` inside a `bracket` scope, seeds it into the IoC `Container`, wires automatic HTTP request logging through `requestLoggerMiddleware`, and guarantees that all buffered entries flush cleanly to `stdout` when the server terminates.
+
+## Internal Architecture and Performance
+
+Naive logging implementations quickly become hidden throughput bottlenecks under load: acquiring a global mutex on `stdout`, formatting `UTCTime` from system clock calls on every request, and allocating intermediate `String` or `Aeson.Value` trees can easily consume more CPU than your route handler. Ask's `fast-logger` backend (`newFastLogger` and `withFastLogger`) eliminates all three bottlenecks:
+
+1. **Per-capability non-blocking buffers**: Log lines are written to `fast-logger`'s `LoggerSet` (`FL.newStdoutLoggerSet FL.defaultBufSize`), avoiding contention across GHC worker capabilities.
+2. **1-Second cached UTC timestamps**: `newUtcTimeCache` uses `Control.AutoUpdate` to refresh both a raw ISO-8601 ASCII byte buffer (`2026-12-10T18:30:00Z`) and a pre-quoted JSON `Encoding` once per second, avoiding repeated `getCurrentTime` formatting on every log line.
+3. **Direct `ByteString.Builder` serialization**: `formatLogTextBuilder` and `formatLogJsonBuilder` stream timestamps, severity tags, messages, and structured fields straight into `Data.ByteString.Builder`, avoiding intermediate `String` allocations.
+4. **Early severity short-circuiting**: `writeLog` checks `lvl < logger.minLevel` before fetching timestamps or invoking `emitFast`, making disabled `Debug` logs practically zero-cost in production.
+
+## Configuring Format and Severity Level
+
+### Severity Levels (`LogLevel`)
+
+`Ask.Core.Logger` defines four strictly ordered severity levels:
+
+```haskell
+data LogLevel
+  = Debug
+  | Info
+  | Warn
+  | Error
+  deriving stock (Eq, Ord, Show, Read, Enum, Bounded)
+```
+
+- **`Debug`**: Verbose diagnostic details useful during local development or temporary incident investigation (query timings, cache hit/miss traces, parsed tokens).
+- **`Info`**: Standard operational lifecycle events (server startup banner, HTTP request summaries, domain milestones like `"Book created"` or `"Migration applied"`).
+- **`Warn`**: Recoverable anomalies that deserve attention (rate limit triggered, invalid token rejected, slow upstream dependency, retry attempt).
+- **`Error`**: Server failures requiring investigation (`5xx` HTTP responses, unhandled exceptions, failed background jobs, database connectivity drops).
+
+Set your application default in `App.hs` with `useLogLevel`, or override it at deployment time with `LOG_LEVEL` (`"debug"`, `"info"`, `"warn"` or `"warning"`, `"error"`, matched case-insensitively). When neither is set explicitly, Ask defaults to `Debug` when `APP_DEBUG=true` and `Info` when `APP_DEBUG=false`.
+
+### Text and JSON Formats (`LogFormat`)
+
+Select the output representation with `useLogFormat` in `App.hs` or via `LOG_FORMAT` (`"json"` selects `LogJson`; any other value selects `LogText`):
+
+```haskell
+app :: AskApp
+app = configureApp $ do
+  useLogFormat LogText
+  useLogLevel Info
+  ...
+```
+
+**Human-readable text output (`LogText`)**:
+
+```text
+[2026-12-10T18:30:00Z] [INFO] HTTP request method="GET" path="/api/v1/books" status=200 duration_ms=0.42
+[2026-12-10T18:30:01Z] [INFO] Book created id=1 title="Programming in Haskell"
+[2026-12-10T18:30:02Z] [WARN] Rate limit exceeded client_key="ip:203.0.113.10" retry_after=14
+```
+
+**Structured JSON output (`LogJson`)**:
+
+```json
+{"timestamp":"2026-12-10T18:30:00Z","level":"INFO","message":"HTTP request","method":"GET","path":"/api/v1/books","status":200,"duration_ms":0.42}
+{"timestamp":"2026-12-10T18:30:01Z","level":"INFO","message":"Book created","id":1,"title":"Programming in Haskell"}
+{"timestamp":"2026-12-10T18:30:02Z","level":"WARN","message":"Rate limit exceeded","client_key":"ip:203.0.113.10","retry_after":14}
+```
+
+<Callout variant="tip">
+  Keep `LOG_FORMAT=text` in your local `.env` for scannable terminal output, and set `LOG_FORMAT=json` in staging and production so Datadog, Grafana Loki, CloudWatch, Google Cloud Logging, or OpenSearch index every structured key automatically.
+</Callout>
+
+## Emitting Log Entries
+
+### Inside Controllers and Middlewares (`AskM`)
+
+Inside any `AppHandler`, middleware, or polymorphic `Has Logger env => AskM env a` computation, use Ask's monadic logging helpers:
+
+```haskell
+import Data.Aeson (toJSON)
+
+store :: AppHandler
+store req = do
+  payload <- validatedJsonBody validateCreateBook req
+  svc     <- resolve @BookService
+  book    <- liftIO (svc.createBook payload)
+
+  logDebug "Book validation and insert completed"
+  logInfoFields "Book created"
+    [ ("id", toJSON book.id)
+    , ("title", toJSON book.title)
+    , ("author_id", toJSON book.authorId)
+    ]
+
+  created book
+```
+
+The full family of `AskM` helpers exported by `Ask.Core.Logger`:
+
+| Helper | Severity | Structured Fields |
+| --- | --- | --- |
+| `logDebug msg` / `logDebugFields msg fields` | `Debug` | None / `[(Text, Value)]` |
+| `logInfo msg` / `logInfoFields msg fields` | `Info` | None / `[(Text, Value)]` |
+| `logWarn msg` / `logWarnFields msg fields` | `Warn` | None / `[(Text, Value)]` |
+| `logError msg` / `logErrorFields msg fields` | `Error` | None / `[(Text, Value)]` |
+| `logWith lvl msg fields` | Dynamic `LogLevel` | `[(Text, Value)]` |
+
+### Inside Domain Services and Repositories (`IO`)
+
+Because Service Handles stay free of `AskM` and `Container`, pass the `Logger` Handle explicitly from `ContainerBuilder` (`logger <- resolveIn @Logger`) and invoke `writeLog :: Logger -> LogLevel -> Text -> [(Text, Value)] -> IO ()`:
+
+```haskell
+mkInventoryService :: Logger -> InventoryRepository -> InventoryService
+mkInventoryService logger repo =
+  InventoryService
+    { reserveStock = \sku qty -> do
+        remaining <- repo.decrement sku qty
+        when (remaining < 10) $
+          writeLog logger Warn "Inventory stock running low"
+            [ ("sku", toJSON sku)
+            , ("remaining", toJSON remaining)
+            ]
+        pure remaining
+    }
+```
+
+Always prefer structured key-value fields over string concatenation (`"Low stock for " <> sku <> ": " <> T.pack (show remaining)`). Static message templates (`"Inventory stock running low"`) with typed fields make dashboard filtering, alerting, and aggregation dramatically cleaner.
+
+### Sanitizing Sensitive Data
+
+Never pass raw passwords, `Authorization` headers, JWT signing keys, credit card numbers, or session tokens into log fields. When logging authentication events, record non-sensitive identifiers such as `user_id`, `subject`, `jti`, or `reason`:
+
+```haskell
+logWarnFields "JWT verification failed"
+  [ ("path", toJSON req.path)
+  , ("reason", toJSON ("expired_token" :: Text))
+  ]
+```
+
+## Automatic HTTP Request Logging
+
+`requestLoggerMiddleware` is included automatically in `defaultMiddlewares` and records a structured summary for every incoming HTTP request:
+
+- **Timing accuracy**: Uses `GHC.Clock.getMonotonicTimeNSec` (a monotonic clock unaffected by NTP wall-clock jumps) and logs `duration_ms` formatted to millisecond precision.
+- **Status-aware severity**:
+  - `2xx`, `3xx`, and `4xx` responses (including `HttpError` aborts) log at `Info` level with `"HTTP request"`.
+  - `5xx` responses log at `Error` level with `"HTTP request"`.
+  - Unhandled non-`HttpError` synchronous exceptions log at `Error` level with `"Unhandled HTTP exception"` and an `"error"` field containing `displayException ex`.
+- **Zero-overhead fast path**: When `Info < logger.minLevel` (for example `LOG_LEVEL=error` in high-volume production services), `requestLoggerMiddleware` skips monotonic clock syscalls and field list allocation for successful requests while still logging `5xx` responses and unhandled exceptions.
+
+### Attaching Correlation IDs to Request Logs
+
+If you propagate an `X-Request-Id` header via custom middleware and `RequestAttributes`, you can include it on every log line inside your controllers by creating a small helper:
+
+```haskell
+logRequestInfo :: Request -> Text -> [(Text, Value)] -> App ()
+logRequestInfo req msg extra =
+  let ridField = case attribute @RequestId req of
+        Just (RequestId rid) -> [("request_id", toJSON rid)]
+        Nothing              -> []
+   in logInfoFields msg (ridField <> extra)
+```
+
+## Testing with `mkMemoryLogger` and `mkNoopLogger`
+
+`Ask.Core.Logger` provides two built-in test loggers so you can verify emitted operational logs or silence noisy output during test runs:
+
+### Capturing Logs with `mkMemoryLogger`
+
+`mkMemoryLogger :: LogLevel -> IO (Logger, IO [LogEntry])` returns a thread-safe `IORef`-backed `Logger` and a snapshot reader returning every recorded `LogEntry` in chronological order:
+
+```haskell
+it "logs a warning when stock drops below 10" $ do
+  (logger, readLogs) <- mkMemoryLogger Debug
+  repo <- mkInMemoryInventoryRepository [("SKU-1", 12)]
+  let svc = mkInventoryService logger repo
+
+  _ <- svc.reserveStock "SKU-1" 5
+  entries <- readLogs
+
+  length entries `shouldBe` 1
+  (head entries).level `shouldBe` Warn
+  (head entries).message `shouldBe` "Inventory stock running low"
+```
+
+You can also pass a `mkMemoryLogger` directly into `withBootedAppWith` during HTTP integration tests to verify that specific endpoints emit audit logs or error reports.
+
+### Silencing Logs with `mkNoopLogger`
+
+When running large integration test suites or Criterion benchmarks where log formatting noise is unwanted, pass `mkNoopLogger :: Logger` to `withBootedAppWith` or your Service Handle constructor.
+
+## Building Custom Log Sinks (`mkLogger`)
+
+Because `Logger` is a standard Handle record, you can forward `LogEntry` values to any destination (such as a rotating log file, syslog, OpenTelemetry collector, or dual-write sink) using `mkLogger :: LogLevel -> (LogEntry -> IO ()) -> Logger`:
+
+```haskell
+mkTeeLogger :: Logger -> Logger -> Logger
+mkTeeLogger primary secondary =
+  mkLogger (min primary.minLevel secondary.minLevel) $ \entry -> do
+    writeLog primary entry.level entry.message entry.fields
+    writeLog secondary entry.level entry.message entry.fields
+```
+
+For simple synchronous scripts or CLI helpers that do not need `withFastLogger` buffering, `Ask.Core.Logger` also exports `mkStdoutLogger :: LogLevel -> Logger` and `mkJsonLogger :: LogLevel -> Logger`.

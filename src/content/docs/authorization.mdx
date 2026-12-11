@@ -1,0 +1,241 @@
+---
+title: Authorization
+section: Security
+description: Design clean role guards, OAuth scope middleware, pure resource ownership policies, and multi-tenant isolation on top of Ask's Middleware and RequestAttributes.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Authentication and authorization answer two distinct security questions:
+
+- **Authentication** verifies **who** is calling your API and returns `401 UNAUTHORIZED` when credentials are missing, expired, or invalid.
+- **Authorization** decides **what** an authenticated caller is permitted to view or mutate and returns `403 FORBIDDEN` (or `404 NOT_FOUND` when hiding cross-tenant existence) when their permissions are insufficient.
+
+Ask intentionally avoids heavyweight runtime permission registries, magic string gates, or reflection-based policy discovery. Because authenticated principals (`JwtClaims` or a domain `AuthenticatedUser`) are stored in typed `RequestAttributes` and routes compose cleanly with middlewares, authorization in Ask follows two crystal-clear Haskell patterns:
+
+1. **Coarse-grained route guards (`AppMiddleware`)**: Protect whole route groups by role or scope before a controller ever runs.
+2. **Fine-grained resource policies (pure functions in `Domain`)**: Evaluate record ownership, workspace membership, and state-dependent rules cleanly and deterministically.
+
+## Coarse-Grained Role and Scope Guard Middlewares
+
+When an entire group of endpoints requires a role (such as `admin` or `editor`) or an API scope (such as `billing:write` or `reports:export`), encapsulate the check as a reusable `AppMiddleware`:
+
+```haskell
+module MyApi.Http.Authorization
+  ( claimRole
+  , claimScopes
+  , requireRole
+  , requireAnyRole
+  , requireScope
+  , requireAllScopes
+  ) where
+
+import Ask
+import Data.Aeson (Value (Array, String))
+import Data.Foldable (toList)
+import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+
+claimRole :: JwtClaims -> Maybe Text
+claimRole claims = case Map.lookup "role" claims.custom of
+  Just (String r) -> Just r
+  _               -> Nothing
+
+claimScopes :: JwtClaims -> [Text]
+claimScopes claims = case Map.lookup "scopes" claims.custom of
+  Just (Array arr) -> [s | String s <- toList arr]
+  _                -> []
+
+requireRole :: Text -> AppMiddleware
+requireRole expected next req = do
+  claims <- requireAttribute @JwtClaims req
+  if claimRole claims == Just expected
+    then next req
+    else abortForbidden ("Requires role: " <> expected)
+
+requireAnyRole :: [Text] -> AppMiddleware
+requireAnyRole allowed next req = do
+  claims <- requireAttribute @JwtClaims req
+  case claimRole claims of
+    Just r | r `elem` allowed -> next req
+    _ -> abortForbidden "Insufficient role permissions"
+
+requireScope :: Text -> AppMiddleware
+requireScope needed next req = do
+  claims <- requireAttribute @JwtClaims req
+  if needed `elem` claimScopes claims
+    then next req
+    else abortForbidden ("Missing required scope: " <> needed)
+
+requireAllScopes :: [Text] -> AppMiddleware
+requireAllScopes required next req = do
+  claims <- requireAttribute @JwtClaims req
+  let granted = claimScopes claims
+  if all (`elem` granted) required
+    then next req
+    else abortForbidden "Missing one or more required scopes"
+```
+
+### Mounting Guards in `Routes/Api.hs`
+
+Attach authentication first and authorization guards immediately beneath it inside a `group`:
+
+```haskell
+apiRoutes :: JwtConfig -> AppRoutes
+apiRoutes jwtCfg =
+  group "/api/v1" $ do
+    group "/admin" $ do
+      useMiddleware (jwtAuthMiddleware jwtCfg)
+      useMiddleware (requireRole "admin")
+      apiResource "/users" AdminUserController.resource
+      get "/audit-logs" AuditController.index
+
+    group "/billing" $ do
+      useMiddleware (jwtAuthMiddleware jwtCfg)
+      get "/invoices" InvoiceController.index
+      withMiddlewares [requireScope "billing:write"] $ do
+        post "/refunds" BillingController.createRefund
+```
+
+<Callout variant="note">
+  Middleware declarations inside a `group` execute top-to-bottom on incoming requests. Always register `useMiddleware (jwtAuthMiddleware jwtCfg)` **before** `useMiddleware (requireRole ...)`. If a role guard executes before JWT authentication, `requireAttribute @JwtClaims` will abort with `401` before the token is verified.
+</Callout>
+
+## Fine-Grained Resource Ownership Policies
+
+Route-level guards cannot decide whether user `42` is permitted to edit or delete book `99`, or whether an editor may modify a published article that has already been locked. Those decisions depend on the loaded database entity itself.
+
+In Ask, model resource policies as **pure functions** inside your `Domain` layer (`src/<Namespace>/Domain/Policies.hs`). Define a strongly typed `Actor` record (constructed once from `JwtClaims` or `AuthenticatedUser`) so policy signatures never inspect raw JSON `Value` maps directly:
+
+```haskell
+module BooksApi.Domain.Policies
+  ( Role (..)
+  , Actor (..)
+  , actorFromClaims
+  , canViewBook
+  , canUpdateBook
+  , canDeleteBook
+  , canPublishBook
+  ) where
+
+import Ask (JwtClaims (..))
+import BooksApi.Domain.Book (Book (..))
+import Data.Aeson (Value (String))
+import Data.Int (Int64)
+import Data.Map.Strict qualified as Map
+import Text.Read (readMaybe)
+import Data.Text qualified as T
+
+data Role = Member | Editor | Admin
+  deriving stock (Eq, Ord, Show)
+
+data Actor = Actor
+  { userId :: !Int64
+  , role   :: !Role
+  }
+  deriving stock (Eq, Show)
+
+actorFromClaims :: JwtClaims -> Maybe Actor
+actorFromClaims claims = do
+  uid <- readMaybe (T.unpack claims.subject)
+  let r = case Map.lookup "role" claims.custom of
+        Just (String "admin")  -> Admin
+        Just (String "editor") -> Editor
+        _                      -> Member
+  pure Actor {userId = uid, role = r}
+
+canViewBook :: Actor -> Book -> Bool
+canViewBook actor book =
+  book.published || book.ownerId == actor.userId || actor.role >= Editor
+
+canUpdateBook :: Actor -> Book -> Bool
+canUpdateBook actor book =
+  book.ownerId == actor.userId || actor.role >= Editor
+
+canDeleteBook :: Actor -> Book -> Bool
+canDeleteBook actor book =
+  (book.ownerId == actor.userId && not book.published) || actor.role == Admin
+
+canPublishBook :: Actor -> Book -> Bool
+canPublishBook actor _book =
+  actor.role >= Editor
+```
+
+### Enforcing Policies in Controllers or Services
+
+Write a tiny helper `requireActor :: Request -> App Actor` and combine it with `Control.Monad.unless` inside your controller actions:
+
+```haskell
+import Control.Monad (unless)
+
+requireActor :: Request -> App Actor
+requireActor req = do
+  claims <- requireAttribute @JwtClaims req
+  orAbort 401 "Malformed authentication claims" (actorFromClaims claims)
+
+update :: AppHandler
+update req = do
+  actor   <- requireActor req
+  bookId  <- requireParam @Int64 "id" req
+  payload <- validatedJsonBody validateUpdateBook req
+  svc     <- resolve @BookService
+
+  book <- liftIO (svc.getBook bookId) >>= orAbortNotFound "Book not found"
+  unless (canUpdateBook actor book) $
+    abortForbidden "You do not have permission to update this book"
+
+  updated <- liftIO (svc.updateBook book.id payload) >>= orAbortNotFound "Book not found"
+  ok updated
+```
+
+When the same authorization rule must hold across multiple entry points (HTTP controllers, background job triggers, and internal RPC/CLI workflows), pass `Actor` straight into your Service Handle (`updateBook :: Actor -> Int64 -> UpdateBookInput -> IO (Either BookError Book)`) and enforce `canUpdateBook` inside the service so it can never be bypassed.
+
+## Multi-Tenant SaaS Isolation
+
+In multi-tenant applications where every table includes a `tenant_id` column, enforcing tenant boundaries exclusively in controllers is error-prone because forgetting one `if record.tenantId /= actor.tenantId` check causes a cross-tenant data leak.
+
+Adopt a defense-in-depth multi-tenant architecture:
+
+1. **Extract a typed `TenantId` once in middleware**: Resolve the authenticated user's active workspace (from a JWT `"tenant_id"` claim or verified `X-Tenant-Id` membership lookup) and attach `newtype TenantId = TenantId { unTenantId :: Int64 }` to `RequestAttributes`.
+2. **Require `TenantId` in every Repository Handle method signature**: Make `findById :: TenantId -> Int64 -> IO (Maybe Book)`, `listPaginated :: TenantId -> PageRequest -> IO (Paginated Book)`, and `deleteById :: TenantId -> Int64 -> IO Bool` impossible to call without a `TenantId`, and apply `whereEq "tenant_id" tenantId.unTenantId` on every query.
+3. **Return `404 Not Found` for cross-tenant IDs**: When `findById tenantA bookOwnedByTenantB` returns `Nothing`, returning `404 NOT_FOUND` instead of `403 FORBIDDEN` prevents callers from enumerating whether arbitrary IDs exist in other tenants' workspaces.
+
+```haskell
+findByIdForTenant :: DbHandle -> TenantId -> Int64 -> IO (Maybe Book)
+findByIdForTenant db (TenantId tid) bid =
+  withDbConnection db $ \conn -> do
+    rows <-
+      fromTable "books"
+        & selectCols ["id", "tenant_id", "title", "published"]
+        & whereEq "tenant_id" tid
+        & whereEq "id" bid
+        & limitRows 1
+        & runSelect conn
+    pure (case rows of (b : _) -> Just b; [] -> Nothing)
+```
+
+## Testing Authorization Policies Exhaustively
+
+Because `canViewBook`, `canUpdateBook`, `canDeleteBook`, and `canPublishBook` are pure Haskell functions with zero `IO`, you can test every combination of `Role`, ownership, and `published` state in microseconds with Hspec:
+
+```haskell
+describe "Book Policies" $ do
+  let owner  = Actor {userId = 10, role = Member}
+      other  = Actor {userId = 20, role = Member}
+      editor = Actor {userId = 30, role = Editor}
+      admin  = Actor {userId = 40, role = Admin}
+      draft  = sampleBook {ownerId = 10, published = False}
+      live   = sampleBook {ownerId = 10, published = True}
+
+  it "allows owners to delete drafts but prevents deleting published books" $ do
+    canDeleteBook owner draft `shouldBe` True
+    canDeleteBook owner live  `shouldBe` False
+
+  it "allows admins to delete published books and blocks other members" $ do
+    canDeleteBook admin live  `shouldBe` True
+    canDeleteBook other draft `shouldBe` False
+    canUpdateBook editor live `shouldBe` True
+```
+
+Pair these pure unit tests with HTTP integration tests verifying that unauthenticated requests receive `401`, unauthorized role/ownership attempts receive `403`, and cross-tenant lookups receive `404`.

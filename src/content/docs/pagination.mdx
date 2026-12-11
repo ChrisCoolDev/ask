@@ -1,0 +1,191 @@
+---
+title: Pagination
+section: Database
+description: Paginate SQL QueryBuilder queries, custom raw SQL joins, and in-memory lists with validated 1-indexed PageRequest parsing, bounds clamping, and standard JSON envelopes.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Returning unbounded tables from a REST endpoint quickly degrades database performance, exhausts server memory, and slows down clients. Ask includes first-class, 1-indexed pagination across three cooperating layers:
+
+- **`Ask.Core.Pagination`**: Defines `PaginationConfig`, `PageRequest`, `PageMeta`, `Paginated a`, `mkPageRequest`, `mkPaginated`, `pageOffset`, and `paginateList`.
+- **`Ask.Http.Request`**: Parses and validates `?page=` and `?per_page=` query strings via `pageRequest` and `pageRequestWith`.
+- **`Ask.Db.QueryBuilder`**: Executes count-plus-slice SQL queries automatically across both SQLite and PostgreSQL via `paginate` and `runPaginate`.
+
+## Parsing Page Parameters from Requests
+
+In any controller action, call `pageRequest :: Request -> AskM env PageRequest` to parse `?page=` and `?per_page=` using `defaultPaginationConfig` (`defaultPerPage = 15`, `maxPerPage = 100`):
+
+```haskell
+index :: AppHandler
+index req = do
+  pageReq <- pageRequest req
+  svc     <- resolve @BookService
+  paged   <- liftIO (svc.listBooksPaginated pageReq)
+  ok paged
+```
+
+### Validation and Bounds Clamping Rules
+
+`pageRequest` and `mkPageRequest` enforce strict, predictable behavior on incoming query strings:
+
+- **Default `page`**: When `?page` is omitted, Ask defaults to page `1`.
+- **Invalid `page`**: Values less than `1` (`?page=0`, `?page=-5`) or non-integers (`?page=abc`) immediately abort with HTTP `400 BAD_REQUEST`.
+- **Default `per_page`**: When `?per_page` is omitted, Ask defaults to `cfg.defaultPerPage` (`15`).
+- **Invalid `per_page`**: Values less than `1` (`?per_page=0`, `?per_page=-10`) or non-integers abort with HTTP `400 BAD_REQUEST`.
+- **Automatic upper clamping**: When `?per_page` exceeds `cfg.maxPerPage` (`100`), Ask silently clamps it to `cfg.maxPerPage` rather than failing the request. This protects your database from clients requesting `?per_page=999999` while keeping forgiving client ergonomics.
+
+### Customizing Page Bounds (`pageRequestWith`)
+
+Endpoints returning compact autocomplete entries or heavier nested aggregates often need custom defaults and ceilings. Pass a tailored `PaginationConfig` to `pageRequestWith`:
+
+```haskell
+autocompletePaging :: PaginationConfig
+autocompletePaging =
+  PaginationConfig
+    { defaultPerPage = 25
+    , maxPerPage     = 200
+    }
+
+searchAuthors :: AppHandler
+searchAuthors req = do
+  pageReq <- pageRequestWith autocompletePaging req
+  ...
+```
+
+## Executing Paginated `QueryBuilder` Queries
+
+`Ask.Db.QueryBuilder` exposes two runners depending on whether you hold a `DbConnection` or a `DbHandle`:
+
+- **`paginate :: FromSqlRow a => DbConnection -> SelectQuery -> PageRequest -> IO (Paginated a)`**: Runs on an active `DbConnection` (for example inside `withDbConnection` or `withDbTransaction`).
+- **`runPaginate :: FromSqlRow a => DbHandle -> SelectQuery -> PageRequest -> IO (Paginated a)`**: Acquires a connection via `withDbConnection` and calls `paginate`.
+
+```haskell
+listPaginated :: DbHandle -> Maybe Bool -> PageRequest -> IO (Paginated Book)
+listPaginated db mPublished pageReq =
+  let baseQuery =
+        fromTable "books"
+          & selectCols ["id", "title", "description", "published", "created_at"]
+          & orderByCol "created_at" Desc
+          & orderByCol "id" Desc
+      filtered = maybe baseQuery (\p -> baseQuery & whereEq "published" p) mPublished
+   in runPaginate db filtered pageReq
+```
+
+Internally, `paginate` executes two parameterized SQL statements derived from your `SelectQuery`:
+
+1. `runCount conn q`: Executes `SELECT COUNT(*) FROM <table> WHERE ...` reusing every `WHERE` condition while dropping `ORDER BY`, `LIMIT`, and `OFFSET`.
+2. `runSelect conn (offsetRows (pageOffset req) (limitRows req.perPage q))`: Fetches the exact page slice where `pageOffset req = (req.page - 1) * req.perPage`.
+
+### Always Supply a Deterministic `ORDER BY`
+
+SQL databases do not guarantee row ordering without an `ORDER BY` clause. Even ordering solely by a non-unique column like `created_at` can cause rows with identical timestamps to shift or appear twice across consecutive pages. Always include a unique tie-breaker column such as `orderByCol "created_at" Desc & orderByCol "id" Desc`.
+
+### Snapshot Consistency Inside a Transaction
+
+If your endpoint serves rapidly changing tables and you want `COUNT(*)` and the `SELECT ... LIMIT ... OFFSET ...` slice to reflect the exact same snapshot on PostgreSQL or SQLite, call `paginate conn q pageReq` inside `withDbTransaction db`:
+
+```haskell
+withDbTransaction db $ \conn ->
+  paginate conn filteredQuery pageReq
+```
+
+## JSON Response Envelope (`Paginated` and `PageMeta`)
+
+`Paginated a` serializes to a clean, Laravel-inspired JSON envelope with `snake_case` metadata keys:
+
+```json
+{
+  "data": [
+    {
+      "id": 16,
+      "title": "Programming in Haskell",
+      "description": "Second Edition",
+      "published": true
+    }
+  ],
+  "meta": {
+    "current_page": 2,
+    "per_page": 15,
+    "total": 42,
+    "last_page": 3,
+    "has_next": true,
+    "has_prev": true
+  }
+}
+```
+
+### Edge-Case Guarantees
+
+`mkPaginated :: PageRequest -> Int -> [a] -> Paginated a` normalizes boundary cases predictably:
+
+- When `total == 0`, `last_page` is normalized to `1` (never `0`), `has_next` is `False`, and `has_prev` is `False` on page `1`.
+- When a client requests a page beyond `last_page` (for example `?page=99` on a 3-page dataset), `data` is `[]`, `has_next` is `False`, and `has_prev` is `True`.
+
+### Transforming Paginated Items with `Functor`
+
+Because `Paginated` derives `Functor`, you can map database entities into public API DTOs while preserving every `PageMeta` field automatically:
+
+```haskell
+pagedBooks <- liftIO (svc.listBooksPaginated pageReq)
+ok (fmap toBookPublicDto pagedBooks)
+```
+
+### Decoding Paginated Envelopes in Tests
+
+Both `PageMeta` and `Paginated a` derive `FromJSON` alongside `ToJSON`. In Hspec HTTP integration tests, decode responses directly with `Aeson.decode @(Paginated Book)` and assert exact counts, `meta.total`, `meta.last_page`, and `meta.has_next`.
+
+## Paginating Raw SQL Joins (`mkPaginated`)
+
+When a complex reporting endpoint uses raw SQL joins, CTEs, or `GROUP BY` aggregations that go beyond `SelectQuery`, construct the exact same `Paginated a` envelope manually using `pageOffset` and `mkPaginated`:
+
+```haskell
+newtype CountRow = CountRow Int64
+
+instance FromSqlRow CountRow where
+  fromSqlRow row = CountRow <$> col 0 row
+
+ph :: DbConnection -> Int -> Text
+ph conn n = case conn.dialect of
+  SqliteDialect   -> "?"
+  PostgresDialect -> "$" <> T.pack (show n)
+
+listBooksWithAuthors :: DbHandle -> PageRequest -> IO (Paginated BookWithAuthor)
+listBooksWithAuthors db pageReq =
+  withDbConnection db $ \conn -> do
+    mCount <- queryOne @CountRow conn
+      "SELECT COUNT(*) FROM books b INNER JOIN authors a ON a.id = b.author_id"
+      []
+    let total = maybe 0 (\(CountRow n) -> fromIntegral n) mCount
+    rows <- queryRows @BookWithAuthor conn
+      ( "SELECT b.id, b.title, a.name FROM books b "
+          <> "INNER JOIN authors a ON a.id = b.author_id "
+          <> "ORDER BY b.id DESC LIMIT " <> ph conn 1 <> " OFFSET " <> ph conn 2
+      )
+      [toSqlValue pageReq.perPage, toSqlValue (pageOffset pageReq)]
+    pure (mkPaginated pageReq total rows)
+```
+
+## Keyset (Cursor) Pagination for Very Large Tables
+
+Offset-based pagination (`LIMIT ... OFFSET ...`) is ideal for admin panels, catalogs, and pages 1 through 100. On tables with millions of rows, deep offsets (`OFFSET 500000`) force the database to scan and discard half a million index entries.
+
+For infinite-scroll feeds or large event logs, use `QueryBuilder`'s `whereLt` / `whereGt` combinators to implement `O(log N)` keyset pagination using the last seen `id`:
+
+```haskell
+listFeedAfterCursor :: DbHandle -> Maybe Int64 -> Int -> IO [AuditEvent]
+listFeedAfterCursor db mCursor pageSize =
+  withDbConnection db $ \conn -> do
+    let q0 =
+          fromTable "audit_events"
+            & selectCols ["id", "action", "actor_id", "created_at"]
+            & orderByCol "id" Desc
+            & limitRows (min 100 (max 1 pageSize))
+        q1 = maybe q0 (\lastId -> q0 & whereLt "id" lastId) mCursor
+    runSelect conn q1
+```
+
+## Paginating In-Memory Collections (`paginateList`)
+
+When implementing `mkInMemoryBookRepository` for fast unit tests or paginating small pre-computed lists, use `paginateList :: PageRequest -> [a] -> Paginated a`. It slices the list using the exact same `pageOffset` and `mkPaginated` formulas as `paginate`, ensuring your unit tests mirror SQL pagination metadata down to the last edge case.

@@ -1,0 +1,228 @@
+---
+title: The AskM Monad
+section: Architecture Concepts
+description: Deep dive into AskM (ReaderT env IO), MonadUnliftIO resource safety, synchronous vs. asynchronous exception semantics, environment projection, and idiomatic monad boundaries.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+At the core of the entire Ask ecosystem sits a single, intentionally minimal monad defined in `Ask.Core.Monad`:
+
+```haskell
+newtype AskM env a = AskM
+  { unAskM :: ReaderT env IO a
+  }
+  deriving newtype
+    ( Functor
+    , Applicative
+    , Monad
+    , MonadIO
+    , MonadReader env
+    )
+```
+
+Every HTTP handler (`type Handler env = Request -> AskM env Response`), every middleware (`type Middleware env = Handler env -> Handler env`), and every framework primitive (`logInfo`, `withDb`, `inTransaction`, `configRequired`, `abortNotFound`, `resolve`) operates inside `AskM env`.
+
+Understanding why Ask is built on `ReaderT env IO` rather than a multi-layer monad transformer stack or algebraic effect system will help you write faster, safer, and far simpler Haskell web applications.
+
+## Why `ReaderT env IO` Instead of Deep Transformer Stacks?
+
+Developers new to Haskell web engineering often ask why Ask does not stack `ExceptT HttpError`, `StateT RequestContext`, or `WriterT [LogEntry]` on top of `IO`. Ask deliberately follows the battle-tested Haskell **ReaderT Design Pattern** for four architectural reasons.
+
+### 1. Lossless Concurrency and Resource Safety via `MonadUnliftIO`
+
+Because `ReaderT env IO` adds only an immutable read-only environment to `IO`, `AskM env a` is isomorphic to `env -> IO a`. That exact isomorphism allows `AskM env` to implement `MonadUnliftIO`:
+
+```haskell
+instance MonadUnliftIO (AskM env) where
+  withRunInIO inner =
+    AskM $
+      ReaderT $ \env ->
+        inner (\action -> runAskM env action)
+```
+
+A monad transformer that threads pure state (`StateT`) or accumulates pure logs (`WriterT`) **cannot** validly implement `MonadUnliftIO`: if a thread forks with `async` or exits via an exception, there is no sound way to merge diverging pure state snapshots back into the parent computation. Because `AskM env` has a lawful `MonadUnliftIO` instance, every `IO` resource-management and concurrency combinator (`bracket`, `finally`, `onException`, `try`, `catch`, `withBinaryFile`, `concurrently`, `race`, `timeout`) lifts cleanly into `AskM` with zero risk of dropped state or leaked handles.
+
+### 2. Shared Mutable State Belongs in Thread-Safe References
+
+Web servers are inherently concurrent: Warp serves hundreds or thousands of requests simultaneously across GHC lightweight threads. When an application genuinely needs shared mutable state (such as a connection pool, an STM rate-limiter bucket table, a metrics counter, or an in-memory TTL cache), storing a `TVar`, `MVar`, or `IORef` inside the immutable `env` guarantees atomic cross-thread visibility and preserves updates even when an exception aborts a single request.
+
+### 3. Runtime Exceptions Protect Transactions and Resource Brackets
+
+Rather than wrapping every return type in `ExceptT HttpError`, Ask signals HTTP aborts (`abortBadRequest`, `abortNotFound`, `abortConflict`, `abortUnprocessable`) by throwing `HttpError` as a structured runtime exception via `liftIO . throwIO`.
+
+Consider what happens when a handler opens a database transaction with `inTransaction` and aborts halfway through:
+
+```haskell
+transferFunds :: AppHandler
+transferFunds req = do
+  payload <- validatedJsonBody validateTransfer req
+  inTransaction $ \conn -> do
+    debitAccount conn payload.fromAccountId payload.amount
+    -- If this check aborts, withDbTransaction's onException triggers
+    -- and executes ROLLBACK automatically!
+    mTarget <- findAccount conn payload.toAccountId
+    target  <- orAbortNotFound "Destination account not found" mTarget
+    creditAccount conn target.id payload.amount
+  noContent
+```
+
+With `ExceptT`, returning `Left err` looks like a *normal* return to `Control.Exception.bracket` and `onException`, making it alarmingly easy to commit partial transactions or leak locks by mistake. With `ReaderT env IO` and structured `HttpError` exceptions, `ROLLBACK` and `bracket` cleanups execute deterministically every time.
+
+### 4. Fast Compilation and Readable Type Errors
+
+A single `newtype` over `ReaderT env IO` requires zero `lift . lift . lift` chains, zero `MonadTrans` boilerplate, zero overlapping typeclass instances, and produces short, immediate GHC error messages when a controller has a type mismatch.
+
+## Core `AskM` Operations
+
+`Ask.Core.Monad` exports everything needed to run, inspect, and transform `AskM` computations.
+
+### Executing an `AskM` Computation (`runAskM`)
+
+`runAskM :: env -> AskM env a -> IO a` supplies the environment and executes the computation in `IO`:
+
+```haskell
+runMaintenanceTask :: Container -> IO ()
+runMaintenanceTask container =
+  runAskM container $ do
+    logInfo "Starting nightly cleanup"
+    svc <- resolve @CleanupService
+    removed <- liftIO svc.purgeExpiredTokens
+    logInfoFields "Nightly cleanup complete" [("removed", toJSON removed)]
+```
+
+Inside the HTTP runtime, `toWaiApplicationWith` calls `runAskM env (pipeline req)` once per incoming request.
+
+### Reading and Scoping the Environment (`ask`, `asks`, `local`)
+
+Because `AskM env` derives `MonadReader env`, you can read or temporarily override the environment anywhere inside a handler or middleware:
+
+- `ask :: AskM env env`: Retrieves the entire environment (for example `Container`).
+- `asks :: (env -> a) -> AskM env a`: Projects a value out of the environment.
+- `local :: (env -> env) -> AskM env a -> AskM env a`: Runs an inner action with a locally transformed environment without affecting sibling or parent computations.
+
+For example, you can silence logging or swap a dependency for a single scoped operation using `local` and `registerValue`:
+
+```haskell
+withAuditLogger :: Logger -> App a -> App a
+withAuditLogger customLogger =
+  local (registerValue customLogger)
+```
+
+### Projecting Smaller Environments (`withEnv`)
+
+Often a reusable library module only requires a focused environment (such as `AskM DbHandle a` or `AskM Logger a`), while your caller operates in `AskM Container a` or a custom `AskM WorkerEnv a`. Use `withEnv :: (env' -> env) -> AskM env a -> AskM env' a` to bridge the two cleanly:
+
+```haskell
+recordHeartbeat :: AskM Logger ()
+recordHeartbeat = do
+  logger <- ask
+  liftIO (writeLog logger Info "Worker heartbeat" [])
+
+-- Run from a custom WorkerEnv record:
+runWorkerTick :: AskM WorkerEnv ()
+runWorkerTick = do
+  withEnv (.workerLogger) recordHeartbeat
+```
+
+Because `withEnv` simply composes the environment projection function before invoking `ReaderT`, it adds zero runtime overhead.
+
+## Working with `IO` and Resource Brackets
+
+### Lifting Plain `IO` (`liftIO`)
+
+Any `IO` action (invoking a Service Handle method, reading the system clock, generating random bytes, or writing a file) lifts into `AskM` via `liftIO`:
+
+```haskell
+now   <- liftIO getCurrentTime
+books <- liftIO svc.listBooks
+```
+
+### Unlifting Callback-Based `IO` APIs (`withRunInIO`)
+
+Whenever an `IO` library expects an `IO` callback (such as `Control.Exception.bracket`, `withBinaryFile`, `Control.Concurrent.Async.concurrently`, or `System.Timeout.timeout`), use `withRunInIO` to run `AskM` actions inside the callback while retaining full access to `env`.
+
+Ask's own `saveBodyToFile` demonstrates this exact idiom:
+
+```haskell
+saveBodyToFile :: Maybe Int64 -> FilePath -> Request -> AskM env Int64
+saveBodyToFile mLimit destPath req =
+  withRunInIO $ \runInIO ->
+    withBinaryFile destPath WriteMode $ \handle ->
+      runInIO (streamBodyWithLimit mLimit req (BS.hPut handle))
+```
+
+If `streamBodyWithLimit` throws `HttpError 413 PAYLOAD_TOO_LARGE` midway through streaming a client upload, `withBinaryFile` immediately closes the OS file descriptor before the exception propagates to Ask's HTTP exception handler.
+
+### Running Concurrent Sub-Tasks Inside an `AppHandler`
+
+`withRunInIO` also lets a single HTTP handler fan out independent queries or upstream API calls concurrently using `Control.Concurrent.Async.concurrently`:
+
+```haskell
+import Control.Concurrent.Async (concurrently)
+
+dashboard :: AppHandler
+dashboard req = do
+  claims   <- requireAttribute @JwtClaims req
+  statsSvc <- resolve @StatsService
+  orderSvc <- resolve @OrderService
+  (stats, recentOrders) <- withRunInIO $ \runInIO ->
+    concurrently
+      (runInIO (liftIO (statsSvc.forUser claims.subject)))
+      (runInIO (liftIO (orderSvc.recentForUser claims.subject 10)))
+  ok (object ["stats" .= stats, "recent_orders" .= recentOrders])
+```
+
+If either concurrent branch throws an exception, `concurrently` cancels the sibling thread cleanly and propagates the failure without leaking threads.
+
+## Handling Exceptions Safely Inside `AskM`
+
+### Catching `HttpError` (`tryHttpError` and `catchHttpError`)
+
+You rarely need to manually write `withRunInIO` + `try` just to handle an `HttpError`. `Ask.Core.Error` exports dedicated `AskM` helpers:
+
+```haskell
+-- Inspect an HttpError as Either without aborting the whole handler
+eResult <- tryHttpError (validatedJsonBody validateInput req)
+case eResult of
+  Left err -> do
+    logWarnFields "Validation failed" [("code", toJSON err.code)]
+    abort err
+  Right input -> ...
+
+-- Or provide a fallback response directly:
+catchHttpError riskyAction $ \err -> do
+  logWarnFields "Falling back after HTTP error" [("status", toJSON err.status)]
+  ok fallbackPayload
+```
+
+### Never Swallow Asynchronous Exceptions
+
+If you ever catch `SomeException` manually inside a custom middleware or background worker using `withRunInIO` and `Control.Exception.try`, **always** check `fromException @SomeAsyncException` and rethrow asynchronous exceptions immediately:
+
+```haskell
+import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO, try)
+
+guardSynchronous :: App a -> App (Either SomeException a)
+guardSynchronous action =
+  withRunInIO $ \runInIO -> do
+    res <- try @SomeException (runInIO action)
+    case res of
+      Left ex | Just (_ :: SomeAsyncException) <- fromException ex -> throwIO ex
+      other -> pure other
+```
+
+Ask's own `corsMiddleware` and `toWaiApplicationWith` enforce this rule strictly so Warp timeouts and `SIGTERM` shutdowns are never blocked by user error handlers.
+
+## Choosing the Right Monad at Each Layer
+
+A clean Ask application uses three deliberate effect boundaries rather than putting `AskM` everywhere:
+
+1. **Controllers and Middlewares (`App` = `AskM Container`)**: Use `App` and `AppHandler` so handlers can call `resolve @BookService`, `logInfo`, `validatedJsonBody`, and `abortNotFound` effortlessly.
+2. **Reusable Framework Helpers and Libraries (`Has dep env => AskM env a`)**: Parameterize reusable helpers over `env` with `Has` constraints (`Has Logger env`, `Has DbHandle env`) so they work both with `Container` and with custom compile-time environments.
+3. **Services and Repositories (Plain `IO`)**: Keep Service Handle and Repository Handle methods in plain `IO` (returning pure values, `Maybe`, or `Either`). Because business logic does not depend on `AskM` or `Container`, you can test every service with ordinary `IO` calls and reuse it from CLI tools, seeders, or background queues without building a container.
+
+<Callout variant="tip">
+  Next, read [Service Container](/docs/container) to see how `Container` and `Has dep env` work together inside `AskM`, and [Concurrency](/docs/concurrency) for advanced `async` and `STM` patterns.
+</Callout>

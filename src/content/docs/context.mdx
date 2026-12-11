@@ -1,0 +1,184 @@
+---
+title: Request Context
+section: Digging Deeper
+description: Propagate strongly typed per-request context cleanly across middlewares and handlers using Ask's RequestAttributes vault, custom context newtypes, and context-aware logging.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+During the lifetime of an HTTP request, upstream middlewares frequently compute, parse, or verify contextual metadata that downstream middlewares and controllers depend on: an authenticated principal (`JwtClaims` or `AuthenticatedUser`), a correlation or trace ID (`X-Request-Id`), a resolved multi-tenant workspace, a client feature-flag snapshot, or the active `ExceptionHandler`.
+
+In dynamically typed languages, frameworks often attach arbitrary string-keyed properties onto a mutable request object or rely on thread-local globals that leak across async boundaries. Ask takes a strictly typed, immutable approach: every `Request` carries a `TypeRep`-indexed attribute vault (`RequestAttributes`) that updates purely as the request flows through the middleware pipeline.
+
+## How `RequestAttributes` Works
+
+Under the hood, `Ask.Http.Request` stores `req.attributes :: RequestAttributes` as a `Map TypeRep Dynamic`. Because keys are Haskell types (`TypeRep`) rather than plain strings, unrelated middlewares and third-party packages can store their own domain `newtype`s with zero risk of key collisions or unsafe string casts.
+
+`Ask.Http.Request` exports six primitives for creating and manipulating attributes:
+
+```haskell
+emptyAttributes  :: RequestAttributes
+insertAttribute  :: forall a. Typeable a => a -> RequestAttributes -> RequestAttributes
+withAttribute    :: forall a. Typeable a => a -> Request -> Request
+attribute        :: forall a. Typeable a => Request -> Maybe a
+requireAttribute :: forall a env. Typeable a => Request -> AskM env a
+deleteAttribute  :: forall a. Typeable a => Request -> Request
+```
+
+Because `withAttribute` and `deleteAttribute` are pure functions returning a new `Request` value, attaching context in a middleware (`next (withAttribute ctx req)`) scopes that value exclusively to downstream middlewares and the matched handler, with zero shared mutable state between concurrent Warp threads.
+
+## Defining Safe Custom Context Types
+
+Always wrap primitive values (`Text`, `Int64`, `UUID`, `Bool`) in dedicated `newtype` or `data` types before storing them in `RequestAttributes`. Never store bare `Text` or `Int64`, because any other middleware storing a bare `Text` would silently overwrite your entry.
+
+```haskell
+module MyApi.Http.Context
+  ( RequestId (..)
+  , TraceContext (..)
+  , TenantContext (..)
+  , requestIdMiddleware
+  , tenantContextMiddleware
+  ) where
+
+import Ask
+import Data.Int (Int64)
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import GHC.Clock (getMonotonicTimeNSec)
+
+newtype RequestId = RequestId { unRequestId :: Text }
+  deriving stock (Eq, Show)
+
+data TraceContext = TraceContext
+  { traceId :: !Text
+  , spanId  :: !Text
+  }
+  deriving stock (Eq, Show)
+
+data TenantContext = TenantContext
+  { tenantId   :: !Int64
+  , tenantSlug :: !Text
+  , planTier   :: !Text
+  }
+  deriving stock (Eq, Show)
+
+requestIdMiddleware :: AppMiddleware
+requestIdMiddleware next req = do
+  rid <- case header "X-Request-Id" req of
+    Just raw | not (T.null (T.strip raw)) -> pure (T.strip raw)
+    _ -> do
+      ns <- liftIO getMonotonicTimeNSec
+      pure ("req-" <> T.pack (show ns))
+  res <- next (withAttribute (RequestId rid) req)
+  pure (withHeader "X-Request-Id" (TE.encodeUtf8 rid) res)
+
+tenantContextMiddleware :: AppMiddleware
+tenantContextMiddleware next req = do
+  slug <- case header "X-Tenant-Slug" req of
+    Just raw | not (T.null (T.strip raw)) -> pure (T.strip raw)
+    _ -> abortBadRequest "X-Tenant-Slug header is required"
+  tenantSvc <- resolve @TenantService
+  mTenant   <- liftIO (tenantSvc.findBySlug slug)
+  tenant    <- orAbortNotFound "Unknown tenant workspace" mTenant
+  next (withAttribute tenant req)
+```
+
+## Reading and Enforcing Context in Handlers
+
+### Optional Lookups (`attribute`)
+
+When a context attribute may or may not have been populated (such as an optional correlation ID, an optional A/B experiment bucket, or a soft-authenticated user), inspect it purely with `attribute @T req :: Maybe T`:
+
+```haskell
+showBook :: AppHandler
+showBook req = do
+  let mReqId = (.unRequestId) <$> attribute @RequestId req
+  logInfoFields "Fetching book details" [("request_id", toJSON mReqId)]
+  ...
+```
+
+### Mandatory Lookups (`requireAttribute`)
+
+When a route sits inside a middleware group that guarantees an attribute is present (such as `jwtAuthMiddleware` or `tenantContextMiddleware`), call `requireAttribute @T req`:
+
+```haskell
+createOrder :: AppHandler
+createOrder req = do
+  claims <- requireAttribute @JwtClaims req
+  tenant <- requireAttribute @TenantContext req
+  input  <- validatedJsonBody validateCreateOrder req
+  svc    <- resolve @OrderService
+  liftIO (svc.createOrder tenant.tenantId claims.subject input) >>= created
+```
+
+If `T` is absent from `req.attributes`, `requireAttribute` automatically aborts the request with HTTP `401 UNAUTHORIZED` (`"Missing authenticated context: <TypeName>"`), preventing unauthenticated handlers from ever executing silently if middleware wiring is misconfigured.
+
+### Removing Context (`deleteAttribute`)
+
+If an inner route group or proxy handler needs to strip a previously attached attribute before invoking a sub-handler, call `deleteAttribute @T req`:
+
+```haskell
+let anonymizedReq = deleteAttribute @JwtClaims req
+```
+
+## Context-Aware Structured Logging Helper
+
+A practical pattern inspired by Laravel's `Context::add(...)` is defining a small request-logging helper that automatically merges `RequestId`, `TenantContext`, and `JwtClaims.subject` into every structured log entry emitted during a request:
+
+```haskell
+module MyApi.Http.Log (logReqInfo, logReqWarn, logReqError) where
+
+import Ask
+import Data.Aeson (Value, toJSON)
+import Data.Maybe (catMaybes)
+import Data.Text (Text)
+import MyApi.Http.Context (RequestId (..), TenantContext (..))
+
+contextFields :: Request -> [(Text, Value)]
+contextFields req =
+  catMaybes
+    [ (\rid -> ("request_id", toJSON rid.unRequestId)) <$> attribute @RequestId req
+    , (\t   -> ("tenant_id", toJSON t.tenantId))       <$> attribute @TenantContext req
+    , (\c   -> ("subject", toJSON c.subject))          <$> attribute @JwtClaims req
+    ]
+
+logReqInfo :: Request -> Text -> [(Text, Value)] -> App ()
+logReqInfo req msg extra = logInfoFields msg (contextFields req <> extra)
+
+logReqWarn :: Request -> Text -> [(Text, Value)] -> App ()
+logReqWarn req msg extra = logWarnFields msg (contextFields req <> extra)
+
+logReqError :: Request -> Text -> [(Text, Value)] -> App ()
+logReqError req msg extra = logErrorFields msg (contextFields req <> extra)
+```
+
+In production with `LOG_FORMAT=json`, every business log line automatically carries `request_id`, `tenant_id`, and `subject`, letting you filter an entire request trace across services in seconds.
+
+## Built-In Framework Attributes
+
+Ask uses `RequestAttributes` internally for three standard types:
+
+| Stored Type | Attached By | Consumed By |
+| --- | --- | --- |
+| `ExceptionHandler` | `toWaiApplicationWith` | `corsMiddleware` (to render downstream exceptions cleanly while attaching CORS headers). |
+| `JwtClaims` | `jwtAuthMiddleware` | Protected controllers and role/scope guard middlewares via `requireAttribute @JwtClaims`. |
+| Custom `user` (`Typeable user`) | `bearerAuthMiddleware` | Protected controllers via `requireAttribute @MyUser`. |
+
+## Propagating Context to Background Jobs
+
+Because `RequestAttributes` lives strictly on the HTTP `Request`, remember that background jobs queued onto a `TBQueue` run asynchronously after the HTTP response finishes. Extract any needed correlation fields (such as `RequestId` or `tenantId`) explicitly into your job payload record before enqueuing so background workers retain full traceability in their structured logs.
+
+## Unit Testing Handlers with Synthetic Attributes
+
+Because `Request` is an immutable value, testing protected handlers and multi-tenant controllers requires zero JWT signing or middleware setup:
+
+```haskell
+let req =
+      withAttribute (TenantContext 7 "acme" "pro")
+        . withAttribute (RequestId "test-req-1")
+        $ emptyRequest GET "/api/v1/orders"
+```
+
+Pass `req` straight into your handler under `runAskM testContainer` to verify authorization, tenant scoping, and logging directly.

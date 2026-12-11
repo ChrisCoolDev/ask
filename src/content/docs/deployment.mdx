@@ -1,0 +1,275 @@
+---
+title: Deployment
+section: Getting Started
+description: Production deployment guide for Ask covering optimized native builds, GHC RTS tuning, environment configuration, graceful shutdown, TLS reverse proxies, database pools, Docker, and systemd.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Deploying an Ask application to production is significantly simpler than deploying interpreted web stacks because GHC compiles your entire application, its dependencies, and the Warp HTTP server into a single native executable. There is no PHP-FPM pool to supervise, no interpreter warmup phase, and no `vendor/` directory of tens of thousands of files to synchronize across servers.
+
+Even so, achieving predictable p99 latencies, safe zero-downtime rolling restarts, and strong security posture requires tuning a small set of compiler flags, GHC runtime parameters, environment variables, and reverse proxy settings. This guide covers every production step from building the release binary to running under Docker or `systemd`.
+
+## Optimizing Production Builds
+
+During local development, `ask dev` compiles with `-O0` so edit-compile-reload cycles finish in seconds. Never deploy a `-O0` development binary to staging or production. Always compile your release artifact with `-O2` optimizations enabled:
+
+```sh
+ask build --release
+```
+
+Internally, `ask build --release` runs `ask sync` to verify your `.cabal` module list and executes `cabal build -O2`. Enabling `-O2` activates GHC's worker/wrapper unboxing, strictness analysis, inlining across module boundaries, and Aeson builder fusion, routinely multiplying JSON throughput and cutting heap allocations substantially compared to `-O0`.
+
+To locate the exact path of the compiled native binary for CI pipelines, tarballs, or container images, use Cabal's `list-bin` command:
+
+```sh
+cabal list-bin exe:books-api
+```
+
+You can also strip debug symbols from the final Linux ELF binary (`strip --strip-unneeded /usr/local/bin/books-api`) to shrink container image sizes by 30% to 50% without affecting runtime performance.
+
+### GHC Multi-Threaded Runtime Flags
+
+Every project scaffolded with `ask new` configures its `executable` stanza with Warp's recommended GHC runtime options:
+
+```ini
+executable books-api
+  import:         warnings
+  hs-source-dirs: app
+  main-is:        Main.hs
+  ghc-options:    -threaded -rtsopts "-with-rtsopts=-N -qg"
+```
+
+Understanding each flag helps you tune the runtime safely for different container shapes:
+
+- **`-threaded`**: Links GHC's multi-threaded runtime system so Warp can accept sockets and execute handlers concurrently across OS threads and offload foreign C calls (such as `libpq` or `direct-sqlite`) without blocking Haskell capabilities.
+- **`-rtsopts`**: Allows passing `+RTS ... -RTS` overrides at startup without recompiling the binary.
+- **`-N`**: Sets the number of Haskell execution capabilities to match the machine's CPU cores. Inside Kubernetes or Docker containers with strict CPU quotas (for example `limits.cpu: "2"` on a 64-core host), always pass an explicit capability count such as `./books-api +RTS -N2 -qg -RTS` so GHC does not spawn 64 capabilities fighting over 2 throttled cores.
+- **`-qg`**: Disables parallel garbage collection across capabilities. For high-concurrency Warp web servers, `-qg` is a widely established best practice that eliminates cross-core GC synchronization stalls and keeps p99 tail latency flat under load.
+- **`-A32m` (optional tuning)**: Increasing the nursery allocation area from GHC's default (`1m`) to `16m` or `32m` reduces minor GC frequency on JSON-heavy APIs if your container has ample RAM.
+
+## Production Environment Variables
+
+In production, inject configuration through your orchestrator's secret store (Kubernetes Secrets, AWS Secrets Manager, Fly Secrets, or a `systemd` `EnvironmentFile` with `0600` permissions) rather than baking a `.env` file into your container image. Remember that `Ask.Core.Config` always gives real process environment variables precedence over `.env`.
+
+```dotenv
+# Network and HTTP server
+APP_HOST=0.0.0.0
+APP_PORT=8080
+APP_DEBUG=false
+
+# Structured JSON logging for centralized aggregators
+LOG_FORMAT=json
+LOG_LEVEL=info
+
+# Request limits and shutdown timing
+MAX_BODY_BYTES=1048576
+REQUEST_TIMEOUT_SECONDS=30
+GRACEFUL_SHUTDOWN_TIMEOUT=15
+
+# PostgreSQL connection pool
+DATABASE_URL=postgres://books_app:strong_secret@db.internal:5432/books_prod?sslmode=require
+DB_POOL_SIZE=16
+DB_POOL_IDLE_TIMEOUT=60
+DB_CONNECT_TIMEOUT=10
+
+# Application secrets
+JWT_SECRET=replace-with-at-least-32-bytes-of-high-entropy-randomness
+```
+
+<Callout variant="warning">
+  Verify that `APP_DEBUG=false` in every production environment. When `APP_DEBUG=true`, Ask's default exception handler includes raw Haskell exception strings in HTTP `500` JSON bodies and lowers the default log level to `Debug`.
+</Callout>
+
+## Graceful Shutdown and Zero-Downtime Rolling Restarts
+
+Zero-downtime deployments depend on draining in-flight HTTP requests and flushing logs and database pools cleanly before a process exits. On Linux and macOS, `warpSettingsFromConfig` automatically registers POSIX `SIGTERM` and `SIGINT` handlers using `System.Posix.Signals`.
+
+When your load balancer or container orchestrator initiates a rolling update and sends `SIGTERM`:
+
+1. **Stop accepting new connections**: Warp immediately closes the listening socket so no new TCP connections are accepted by the retiring instance.
+2. **Drain in-flight requests**: Active HTTP handlers are allowed up to `GRACEFUL_SHUTDOWN_TIMEOUT` seconds (default `15`) to finish writing their responses normally.
+3. **Close database pools**: Once Warp exits cleanly, `withBootedApp` unwinds its `bracket` scopes in strict reverse order, calling `closeDbHandle` to close pooled PostgreSQL sockets or finalize SQLite prepared statements, WAL readers, and the writer handle.
+4. **Flush structured logs**: `withFastLogger` flushes all buffered entries in `fast-logger` to `stdout` so your final request logs are never truncated.
+
+### Aligning Orchestrator Timeouts
+
+Always configure your orchestrator's hard kill timeout (`terminationGracePeriodSeconds` in Kubernetes or `TimeoutStopSec` in `systemd`) to be at least 5 to 10 seconds **larger** than `GRACEFUL_SHUTDOWN_TIMEOUT`. For example, if `GRACEFUL_SHUTDOWN_TIMEOUT=15`, set `terminationGracePeriodSeconds: 30` so the kernel does not send `SIGKILL` while database pools and log buffers are still closing.
+
+## Reverse Proxies, TLS, and Security Hardening
+
+Warp natively supports HTTP/1.1 and HTTP/2, and in production it is best deployed behind a TLS-terminating reverse proxy such as Nginx, Caddy, Envoy, Cloudflare, or a cloud Application Load Balancer.
+
+### Hardening Your Application Middleware Stack
+
+Before exposing an API to the public internet, replace development defaults in `App.hs` with explicit production policies:
+
+```haskell
+useMiddlewares
+  [ securityHeadersMiddleware
+      defaultSecurityHeadersConfig
+        { strictTransportSecurity = Just "max-age=63072000; includeSubDomains"
+        }
+  , corsMiddleware
+      defaultCorsConfig
+        { allowedOrigins = ["https://app.example.com"]
+        , allowCredentials = True
+        }
+  , compressionMiddleware defaultCompressionConfig
+  , requestLoggerMiddleware
+  ]
+```
+
+### Example Nginx Upstream Configuration
+
+Ensure your reverse proxy forwards client IP headers (`X-Forwarded-For` and `X-Real-IP`) so `defaultRateLimitKey` throttles individual callers accurately, and disable proxy buffering on Server-Sent Events (`sse`) routes:
+
+```nginx
+upstream books_api {
+    server 127.0.0.1:8080;
+    keepalive 32;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name api.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/api.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;
+
+    client_max_body_size 2m;
+
+    location / {
+        proxy_pass         http://books_api;
+        proxy_http_version 1.1;
+        proxy_set_header   Connection "";
+        proxy_set_header   Host $host;
+        proxy_set_header   X-Real-IP $remote_addr;
+        proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_read_timeout 35s;
+    }
+
+    # Disable buffering for SSE endpoints
+    location /api/v1/events/stream {
+        proxy_pass         http://books_api;
+        proxy_http_version 1.1;
+        proxy_set_header   Connection "";
+        proxy_buffering    off;
+        proxy_cache        off;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+## Database Production Practices
+
+### PostgreSQL Connection Pool Sizing
+
+When deploying multiple Ask replicas against PostgreSQL, calculate your total connection ceiling across the fleet: `replicas * DB_POOL_SIZE` must stay comfortably below PostgreSQL's `max_connections` (reserving headroom for migrations, admin sessions, and monitoring). For example, 4 replicas with `DB_POOL_SIZE=16` consume at most 64 connections. If you run dozens of replicas, place PgBouncer in transaction-pooling mode between Ask and PostgreSQL.
+
+During rolling deployments where several replicas boot concurrently, Ask's migration runner acquires a PostgreSQL transaction-scoped advisory lock (`pg_advisory_xact_lock`) automatically. Only the first replica executes pending `.sql` migrations while the remaining replicas block briefly until the migration transaction commits, then proceed cleanly with zero race conditions.
+
+If your security policy forbids application runtime roles from running DDL (`CREATE TABLE`, `ALTER TABLE`), call `disableAutoMigrations` in `App.hs` and execute migrations from a dedicated one-off release job with elevated credentials before rolling out the new application image.
+
+### Production SQLite Deployment
+
+`ask-db-sqlite` is genuinely production-ready for single-node services, internal control planes, and read-heavy APIs. Out of the box, file-backed databases configure `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, a 5-second `busy_timeout`, an 8-connection concurrent read-only WAL pool, and a 64-statement prepared cache per connection.
+
+Follow three rules when running SQLite in production:
+
+1. Always store `DB_PATH` on a local block volume (EBS, NVMe, or persistent local disk) rather than NFS or network-mounted filesystems where POSIX file locking breaks WAL safety.
+2. Run a single writer instance per SQLite database file; do not mount the same SQLite file into multiple concurrent write replicas.
+3. Configure continuous WAL replication or scheduled snapshots using Litestream or SQLite's online backup API.
+
+## Container Deployment with Multi-Stage Docker
+
+A multi-stage `Dockerfile` compiles the Haskell binary with `-O2` in a builder image and copies only the stripped native executable, `libpq5`, CA certificates, and your `migrations/` directory into a minimal Debian runtime image:
+
+```dockerfile
+FROM haskell:9.10-slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libpq-dev pkg-config ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Cache Hackage dependency builds across application code changes
+COPY cabal.project books-api.cabal ./
+RUN cabal update && cabal build --only-dependencies -O2
+
+COPY . .
+RUN cabal build -O2 exe:books-api \
+    && cp "$(cabal list-bin exe:books-api)" /usr/local/bin/books-api \
+    && strip --strip-unneeded /usr/local/bin/books-api
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libpq5 ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /usr/sbin/nologin appuser
+
+WORKDIR /app
+
+COPY --from=builder /usr/local/bin/books-api /usr/local/bin/books-api
+COPY --chown=appuser:appuser migrations ./migrations
+
+USER appuser
+
+ENV APP_HOST=0.0.0.0 \
+    APP_PORT=8080 \
+    APP_DEBUG=false \
+    LOG_FORMAT=json \
+    LOG_LEVEL=info
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8080/api/v1/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/books-api"]
+CMD ["+RTS", "-N2", "-qg", "-RTS"]
+```
+
+Running as a non-root user (`appuser`) and separating the `--only-dependencies` build layer keeps images secure and makes CI rebuilds fast whenever only `src/` files change.
+
+## Bare-Metal Deployment with `systemd`
+
+For VPS or bare-metal Linux servers, run your compiled Ask binary directly under `systemd` with automatic restarts and locked-down environment files:
+
+```ini
+[Unit]
+Description=Books API (Ask Haskell Web Service)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=booksapi
+Group=booksapi
+WorkingDirectory=/opt/books-api
+EnvironmentFile=/etc/books-api/env
+ExecStart=/opt/books-api/bin/books-api +RTS -N -qg -RTS
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/books-api
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Because Ask writes structured logs directly to `stdout`, `systemd` automatically forwards every log line into `journald`, where you can query logs with `journalctl -u books-api -f` or ship them to Vector, Fluent Bit, or Promtail.
+
+## Health Checks and Pre-Flight Verification
+
+Before routing production traffic to a newly built binary, verify two checks in your deployment pipeline:
+
+1. **Compiled route table check**: Run `./books-api --routes` in CI to confirm every expected endpoint and middleware count is registered.
+2. **Readiness probe**: Expose a readiness endpoint (for example `GET /api/v1/health` or `GET /api/v1/ready`) that executes a lightweight `SELECT 1` query against `DbHandle` and returns `200 OK` only when the database connection pool is healthy, allowing your load balancer to pull degraded instances out of rotation automatically.

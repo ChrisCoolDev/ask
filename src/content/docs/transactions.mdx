@@ -1,0 +1,125 @@
+---
+title: Transactions & Savepoints
+section: Database
+description: Ensure atomic multi-step database writes with withDbTransaction, inTransaction, per-thread TxRegistry reentrancy, and nested SQL SAVEPOINTs.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+Whenever a business operation executes more than one database write, such as debiting one account and crediting another, inserting an order alongside its line items, or reading an existing row before updating it, those statements must succeed or fail together as a single atomic unit.
+
+Ask provides first-class transaction management across both `ask-db-sqlite` and `ask-db-postgres` via `withDbTransaction` (in `IO`) and `inTransaction` (in `AskM`), featuring automatic rollback on any exception, per-thread connection reentrancy, and automatic nested SQL `SAVEPOINT`s.
+
+## Basic Atomic Transactions
+
+### Inside Repositories and Services (`withDbTransaction`)
+
+```haskell
+transferFunds :: DbHandle -> Int64 -> Int64 -> Int64 -> IO ()
+transferFunds db fromId toId amountCents =
+  withDbTransaction db $ \conn -> do
+    debited <- executeSql conn
+      "UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?"
+      [SqlInteger amountCents, SqlInteger fromId, SqlInteger amountCents]
+    if debited == 0
+      then throwIO (mkHttpError 409 "INSUFFICIENT_FUNDS" "Insufficient account balance" Nothing)
+      else do
+        _ <- executeSql conn
+          "UPDATE accounts SET balance = balance + ? WHERE id = ?"
+          [SqlInteger amountCents, SqlInteger toId]
+        pure ()
+```
+
+If any SQL error, `IOException`, `HttpError`, or asynchronous exception occurs inside the callback, Ask immediately issues `ROLLBACK;` before rethrowing the exception. If the callback finishes normally, Ask issues `COMMIT;` and returns the result.
+
+### Inside Controllers and `AskM` (`inTransaction`)
+
+Whenever `Has DbHandle env` is satisfied (including every `AppHandler`), `inTransaction` injects `DbHandle` automatically:
+
+```haskell
+checkout :: AppHandler
+checkout req = do
+  payload <- validatedJsonBody validateCheckout req
+  order <- inTransaction $ \conn -> do
+    orderId <- runInsertReturningId conn "orders" [("customer_id", SqlInteger payload.customerId)]
+    mapM_ (\item -> runInsert conn "order_items"
+      [ ("order_id", SqlInteger orderId)
+      , ("sku",      SqlText item.sku)
+      , ("quantity", SqlInteger (fromIntegral item.qty))
+      ]) payload.items
+    pure orderId
+  created (object ["order_id" .= order])
+```
+
+Because Ask represents `abort*` helpers as `IO` exceptions (`HttpError`), calling `abortConflict` or `abortNotFound` inside `inTransaction` automatically rolls back the entire transaction before Ask's `ExceptionHandler` renders the HTTP error response!
+
+## How Each Driver Manages Transactions Under the Hood
+
+### SQLite (`BEGIN IMMEDIATE;`)
+
+When starting a top-level transaction on `ask-db-sqlite`, Ask acquires the writer `MVar` and executes `BEGIN IMMEDIATE;` rather than plain `BEGIN;`.
+
+Why `BEGIN IMMEDIATE;`? In SQLite WAL mode, a deferred `BEGIN;` starts as a read transaction and attempts to upgrade to a write lock on the first `INSERT`/`UPDATE`. If two transactions both start with `BEGIN;`, read a row, and then try to upgrade to a write lock simultaneously, SQLite immediately fails one with `SQLITE_BUSY` without even waiting for `busy_timeout`. `BEGIN IMMEDIATE;` acquires the write lock cleanly upfront while allowing all 8 WAL reader pool connections to continue serving concurrent `SELECT` queries unblocked.
+
+### PostgreSQL (Pooled Connection Pinning)
+
+When starting a top-level transaction on `ask-db-postgres`, Ask checks out a single `PQ.Connection` from `resource-pool` inside `Control.Exception.mask`, executes `BEGIN;`, pins that exact connection to the current thread in `TxRegistry`, and runs your callback with `restore`.
+
+- On normal completion: executes `COMMIT;`, verifies `PQ.status conn == PQ.ConnectionOk`, and returns the healthy connection to the pool (or destroys it if the connection broke).
+- On exception: attempts `ROLLBACK;`, checks both rollback success and `PQ.status conn`, and destroys the connection if rollback failed or the socket dropped so a dirty transaction is **never** returned to the pool.
+
+## Reentrant Transactions (`TxRegistry`)
+
+A common architectural problem with repository patterns is composing two repositories inside one atomic transaction without passing a raw `DbConnection` through every service interface.
+
+Ask solves this cleanly with `TxRegistry` (`IORef (Map ThreadId (DbConnection, Int))`):
+
+1. When `withDbTransaction db` begins on thread `T`, it registers `(txConn, depth = 1)` for `T` inside `bracket_`.
+2. If any downstream function or repository called on thread `T` invokes `withDbConnection db`, Ask looks up `T` in `TxRegistry`, finds the active `txConn`, and immediately reuses it instead of borrowing a second connection from the pool or deadlocking on the SQLite writer `MVar`.
+3. As a result, a service method can orchestrate multiple independent repositories atomically with zero signature changes:
+
+```haskell
+placeOrder :: DbHandle -> OrderRepository -> InventoryRepository -> CreateOrderInput -> IO Order
+placeOrder db orderRepo inventoryRepo inp =
+  withDbTransaction db $ \_ -> do
+    -- Both repositories call `withDbConnection db` or `withDbTransaction db` internally;
+    -- both automatically share this exact transaction!
+    inventoryRepo.decrementStock inp.sku inp.quantity
+    orderRepo.create inp
+```
+
+## Nested Transactions with Automatic SQL `SAVEPOINT`s
+
+When `withDbTransaction db` is invoked on a thread that **already** has an active transaction in `TxRegistry`, Ask delegates to `withNestedSavepoint`:
+
+1. Increments the nesting depth and issues `SAVEPOINT ask_sp_<depth>;`.
+2. Executes the inner callback on the active `txConn`.
+3. On success, issues `RELEASE SAVEPOINT ask_sp_<depth>;`.
+4. On exception, issues `ROLLBACK TO SAVEPOINT ask_sp_<depth>; RELEASE SAVEPOINT ask_sp_<depth>;` and rethrows the exception.
+
+This lets you implement **partial rollback / best-effort sub-steps** cleanly using `try`:
+
+```haskell
+withDbTransaction db $ \conn -> do
+  orderId <- runInsertReturningId conn "orders" [("status", SqlText "confirmed")]
+
+  -- Best-effort audit write: if it fails, only the savepoint rolls back;
+  -- the confirmed order stays intact and commits cleanly.
+  _ <- try @SomeException $
+    withDbTransaction db $ \innerConn -> do
+      _ <- runInsert innerConn "audit_log" [("order_id", SqlInteger orderId)]
+      pure ()
+
+  pure orderId
+```
+
+## Concurrency Caveats and Best Practices
+
+<Callout variant="warning">
+  `TxRegistry` keys active transactions by `ThreadId`. If you spawn a background thread with `forkIO` or `async` **inside** `withDbTransaction`, the child thread has a different `ThreadId` and will run outside the parent transaction on a separate connection. Keep all SQL statements that belong to a single atomic transaction on the same thread.
+</Callout>
+
+### Keep Transactions Short and Free of Network I/O
+
+Never call slow external HTTP APIs (Stripe, SMTP, webhooks) while holding an open `withDbTransaction`. On SQLite, an open write transaction blocks other writers; on PostgreSQL, holding a transaction across a 5-second HTTP timeout ties up one of your pooled `DB_POOL_SIZE` connections and can exhaust the pool under load. Instead, perform external calls either before opening the transaction or after the transaction commits (for example by enqueuing a job on a [Background Queue](/docs/queues)).

@@ -1,0 +1,21 @@
+{
+  "name": "Ask Framework Documentation",
+  "short_name": "Ask Docs",
+  "description": "Official documentation for Ask, a Laravel-inspired web framework for Haskell built on ReaderT, Handles, and WAI/Warp.",
+  "start_url": "/docs/installation",
+  "display": "standalone",
+  "background_color": "#fdfdfc",
+  "theme_color": "#111110",
+  "icons": [
+    {
+      "src": "/favicon-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/favicon-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

@@ -1,0 +1,144 @@
+---
+title: Domain Events
+section: Digging Deeper
+description: Decouple side effects from core domain services using typed Domain Events, EventBus Handles, post-commit dispatch, and test spies.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+As an application matures, a single business action often triggers several unrelated side effects. When a user registers or completes an order, you might want to record an audit log entry, send a welcome email, invalidate a cached summary, and notify a webhook endpoint.
+
+Hardcoding all four side effects directly into `OrderService.createOrder` tightly couples your core domain to every downstream subsystem. Instead, Ask's Handle pattern makes it effortless to implement a lightweight, strongly typed **Domain Event Dispatcher** (`EventBus`) registered in `ContainerBuilder`.
+
+## Defining Strongly Typed Domain Events
+
+Unlike stringly typed event names that can drift silently during refactoring, Haskell sum types let GHC enforce exhaustiveness across every listener:
+
+```haskell
+module MyApi.Domain.Events
+  ( DomainEvent (..)
+  , EventListener
+  , EventBus (..)
+  , mkEventBus
+  , mkNoopEventBus
+  , mkSpyEventBus
+  ) where
+
+import Ask (LogLevel (..), Logger, writeLog)
+import Control.Exception (SomeAsyncException, SomeException, displayException, fromException, throwIO, try)
+import Data.Aeson (toJSON)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.Int (Int64)
+import Data.Text (Text)
+import Data.Text qualified as T
+
+data DomainEvent
+  = UserRegistered !Int64 !Text
+  | BookPublished !Int64 !Text
+  | OrderCompleted !Int64 !Int64
+  deriving stock (Eq, Show)
+
+type EventListener = DomainEvent -> IO ()
+
+newtype EventBus = EventBus
+  { publish :: DomainEvent -> IO ()
+  }
+```
+
+## Fault-Isolated Synchronous Dispatch (`mkEventBus`)
+
+Build an `EventBus` that invokes each registered listener in order while isolating non-fatal listener exceptions (logging them via `Logger`) so a failing analytics or webhook listener does not crash an already-committed user request:
+
+```haskell
+mkEventBus :: Logger -> [EventListener] -> EventBus
+mkEventBus logger listeners =
+  EventBus
+    { publish = \ev -> mapM_ (runListener ev) listeners
+    }
+  where
+    runListener :: DomainEvent -> EventListener -> IO ()
+    runListener ev listener = do
+      res <- try @SomeException (listener ev)
+      case res of
+        Right () -> pure ()
+        Left ex -> case fromException @SomeAsyncException ex of
+          Just _  -> throwIO ex
+          Nothing ->
+            writeLog logger Error "Domain event listener failed"
+              [ ("event", toJSON (show ev))
+              , ("error", toJSON (T.pack (displayException ex)))
+              ]
+
+mkNoopEventBus :: EventBus
+mkNoopEventBus = EventBus (\_ -> pure ())
+
+mkSpyEventBus :: IO (EventBus, IO [DomainEvent])
+mkSpyEventBus = do
+  ref <- newIORef []
+  let bus = EventBus (\ev -> atomicModifyIORef' ref (\xs -> (ev : xs, ())))
+  pure (bus, reverse <$> readIORef ref)
+```
+
+## Writing Listeners and Wiring in `ContainerBuilder`
+
+Each listener pattern-matches only the events it cares about and ignores the rest. Slow or external listeners (such as sending emails or calling webhooks) should enqueue a job onto your [Background Queue](/docs/queues) so `bus.publish` returns immediately:
+
+```haskell
+auditListener :: Logger -> EventListener
+auditListener logger ev = case ev of
+  UserRegistered uid email ->
+    writeLog logger Info "Audit: user registered" [("user_id", toJSON uid), ("email", toJSON email)]
+  BookPublished bid title ->
+    writeLog logger Info "Audit: book published" [("book_id", toJSON bid), ("title", toJSON title)]
+  OrderCompleted oid totalCents ->
+    writeLog logger Info "Audit: order completed" [("order_id", toJSON oid), ("total_cents", toJSON totalCents)]
+
+welcomeEmailListener :: JobQueue -> EventListener
+welcomeEmailListener queue ev = case ev of
+  UserRegistered uid email -> queue.enqueue (SendWelcomeEmail uid email)
+  _                        -> pure ()
+
+registerEventBus :: ContainerBuilder ()
+registerEventBus = do
+  logger <- resolveIn @Logger
+  queue  <- resolveIn @JobQueue
+  singleton (mkEventBus logger [auditListener logger, welcomeEmailListener queue])
+```
+
+## Publishing Events After Transaction Commit
+
+Always publish domain events **after** `withDbTransaction` returns and commits, never inside the transaction block:
+
+```haskell
+publishBook :: DbHandle -> BookRepository -> EventBus -> Int64 -> IO (Maybe Book)
+publishBook db repo bus bookId = do
+  mPublished <- withDbTransaction db $ \_ ->
+    repo.update bookId Nothing (Just True)
+  case mPublished of
+    Nothing -> pure Nothing
+    Just book -> do
+      -- Database transaction is now durably committed!
+      bus.publish (BookPublished book.id book.title)
+      pure (Just book)
+```
+
+<Callout variant="warning">
+  Publishing an event **inside** `withDbTransaction` creates two subtle bugs: if the transaction subsequently rolls back, listeners have already fired emails or webhooks for a change that never happened; and if a listener runs on a background thread (`TBQueue`), it may query the database before `COMMIT` makes the new row visible.
+</Callout>
+
+## Asserting Dispatched Events in Tests
+
+In `ServiceSpec.hs`, pass `mkSpyEventBus` to your service constructor and verify exact domain events deterministically without firing any real listeners:
+
+```haskell
+it "emits BookPublished when a book is published" $ do
+  repo <- mkInMemoryBookRepository
+  (bus, readEvents) <- mkSpyEventBus
+  book <- repo.create "Haskell Programming" 1
+
+  _ <- publishBook fakeDb repo bus book.id
+
+  events <- readEvents
+  events `shouldBe` [BookPublished book.id "Haskell Programming"]
+```

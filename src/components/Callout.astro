@@ -1,0 +1,30 @@
+---
+interface Props {
+  variant?: 'tip' | 'note' | 'warning';
+}
+
+const { variant = 'tip' } = Astro.props;
+const normalized = variant === 'warning' ? 'warning' : 'tip';
+---
+
+<div class="ask-callout" data-variant={normalized}>
+  <div class="ask-callout-icon" aria-hidden="true">
+    {normalized === 'warning' ? (
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+        <path d="M8 4.2V8.8M8 11.4V11.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" />
+      </svg>
+    ) : (
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+        <path
+          d="M8 2.2C5.9 2.2 4.2 3.9 4.2 6C4.2 7.4 5 8.6 6 9.3V11H10V9.3C11 8.6 11.8 7.4 11.8 6C11.8 3.9 10.1 2.2 8 2.2Z"
+          stroke="currentColor"
+          stroke-width="1.25"
+        />
+        <path d="M6.4 12.6H9.6M6.9 14.1H9.1" stroke="currentColor" stroke-width="1.25" stroke-linecap="square" />
+      </svg>
+    )}
+  </div>
+  <div class="ask-callout-body">
+    <slot />
+  </div>
+</div>

@@ -1,0 +1,201 @@
+---
+title: Coming from Laravel
+section: Prologue
+description: A comprehensive conceptual and code-level guide for Laravel developers learning how Ask translates familiar Laravel workflows into idiomatic Haskell.
+---
+import Callout from '../../components/Callout.astro';
+
+## Introduction
+
+If you have spent years building REST APIs and web services with Laravel, Ask is designed to feel immediately navigable from your very first hour. You will encounter the same core developer ergonomics that make Laravel productive: a predictable directory structure, an Artisan-inspired CLI (`ask-cli`), a declarative service container wired through service providers, clean RESTful resource routing, middleware pipelines, automatic HTTP `422` validation envelopes, a fluent SQL query builder with Laravel-compatible pagination metadata, and versioned database migrations.
+
+At the same time, Haskell is a statically typed, purely functional, compiled language with immutable data and explicit side effects. Rather than forcing object-oriented PHP idioms such as class inheritance, mutable Active Record objects, magic `__call` methods, or runtime reflection onto Haskell, Ask translates every Laravel capability into its cleanest idiomatic Haskell counterpart. Understanding both the parallels and the deliberate differences will let you move at full speed without fighting the compiler.
+
+## Architectural Philosophy: Handles Instead of Classes and Facades
+
+In Laravel, business components are PHP classes whose constructors are inspected at runtime through PHP's Reflection API. Shared framework facilities are accessed through static facades such as `Log::info(...)`, `DB::transaction(...)`, or `Config::get(...)`, which delegate under the hood to the global service container.
+
+In Ask, every repository, service, logger, and database connection is a **Handle**: an ordinary immutable Haskell record whose fields are functions. A `BookRepository` is not a class implementing an interface; it is simply a record holding `listAll`, `findById`, `create`, `update`, and `deleteById`. Because Handles are plain values, you can wrap them in decorators (for caching, metrics, or auditing), compose them with ordinary functions, or replace them in unit tests with an in-memory constructor (`mkInMemoryBookRepository`) without reflection or mocking libraries.
+
+To preserve Laravel's low-ceremony ergonomics inside HTTP handlers, Ask pairs Handles with `AskM env a` (a `newtype` around `ReaderT env IO a`) and a `TypeRep`-indexed `Container`. Inside an `AppHandler`, you resolve collaborators via `resolve @BookService`, emit logs via `logInfo`, and open database transactions via `inTransaction`, all without manually passing ten arguments through every route handler. Meanwhile, your inner services and repositories accept explicit Handle arguments so their dependencies remain visible in their type signatures.
+
+## Quick Concept Mapping
+
+| Laravel Concept | Ask Equivalent | Key Package / Module |
+| --- | --- | --- |
+| `php artisan` | `ask` CLI (`new`, `make:resource`, `routes`, `sync`) | `ask-cli` |
+| `bootstrap/app.php` | `configureApp` in `src/<Namespace>/App.hs` | `Ask.Application` |
+| `AppServiceProvider` | `ServiceProvider` and `ContainerBuilder` | `Ask.Application`, `Ask.Core.Container` |
+| `app()->make(Service::class)` | `resolve @BookService` / `resolveIn @BookService` | `Ask.Core.Container` |
+| `routes/api.php` | `src/<Namespace>/Routes/Api.hs` (`RouteBuilder`) | `Ask.Http.Router` |
+| `Route::apiResource(...)` | `apiResource "/books" BookController.resource` | `Ask.Http.Router` |
+| Middleware classes | `Middleware env = Handler env -> Handler env` | `Ask.Http.Middleware` |
+| Form Request (`rules()`) | `Validation ValidationErrors a` + `validatedJsonBody` | `Ask.Validation`, `Ask.Http.Request` |
+| `abort(404, ...)` | `abortNotFound`, `orAbortNotFound`, `abortConflict` | `Ask.Core.Error` |
+| `DB::table('books')` | `fromTable "books" & whereEq ... & runSelect` | `Ask.Db.QueryBuilder` |
+| `DB::transaction(...)` | `inTransaction` (with automatic nested `SAVEPOINT`s) | `Ask.Db.Connection` |
+| `->paginate(15)` | `runPaginate` returning `{"data": [...], "meta": {...}}` | `Ask.Db.QueryBuilder`, `Ask.Core.Pagination` |
+| `database/migrations/*.php` | `migrations/*.sql` (`-- +ask Up` / `-- +ask Down`) | `Ask.Db.Migration` |
+| `Log::info(...)` | `logInfo` / `logInfoFields` (`fast-logger`) | `Ask.Core.Logger` |
+| `throttle:60,1` | `newRateLimitMiddleware` (STM sliding window) | `Ask.Http.Security` |
+| Sanctum / JWT guard | `bearerAuthMiddleware` / `jwtAuthMiddleware` (HS256) | `Ask.Http.Middleware`, `Ask.Http.Jwt` |
+| PHPUnit / Pest feature tests | Hspec + `withBootedAppWith` + `Network.Wai.Test` | `ask`, `wai-extra`, `hspec` |
+
+## Runtime Model: Persistent Process vs. Per-Request Lifecycle
+
+The single biggest operational shift when coming from PHP and Laravel is the execution model. In standard PHP-FPM deployments, every HTTP request starts with a fresh memory space, boots the framework (or relies on Octane to stay resident), executes the controller, and tears down all PHP objects at the end of the request.
+
+An Ask application compiles to a single native binary running GHC's multi-threaded runtime on top of Warp. Your `Container`, database connection pools (`ask-db-sqlite` WAL reader pool or `ask-db-postgres` `resource-pool`), compiled Segment Trie `Router`, `fast-logger` buffer, and STM rate limiter are initialized **once** at startup and shared safely across thousands of concurrent lightweight green threads.
+
+This difference has three immediate benefits for Laravel developers:
+
+1. **Zero per-request boot overhead**: Routing, dependency resolution, and connection checkout happen in microseconds without autoloading files or rebuilding container bindings on each request.
+2. **In-process concurrency primitives**: You can use Haskell's `async`, `STM`, `TVar`, and `TBQueue` directly inside your application process for rate limiting, in-memory caches, and background worker pools without immediately provisioning external services.
+3. **Compile-time safety across refactors**: Renaming a field on a `Book` record, changing a service method signature, or removing a column decoder produces an immediate compiler error across every controller, repository, and test that touches it.
+
+## Side-by-Side Code Walkthrough
+
+### Routing and Resource Controllers
+
+In Laravel, you group API routes under a version prefix, attach authentication middleware, and register a resource controller in `routes/api.php`:
+
+```php
+Route::prefix('api/v1')->middleware(['auth:sanctum'])->group(function () {
+    Route::apiResource('books', BookController::class);
+});
+```
+
+In Ask, `src/<Namespace>/Routes/Api.hs` expresses the exact same intent using a monadic `RouteBuilder`:
+
+```haskell
+apiRoutes :: AppRoutes
+apiRoutes =
+  group "/api/v1" $ do
+    get "/health" HealthController.index
+    group "" $ do
+      useMiddleware (jwtAuthMiddleware jwtCfg)
+      apiResource "/books" BookController.resource
+```
+
+Notice that `BookController` is an ordinary Haskell module exporting `AppHandler` functions and a `resource :: AppResource` value constructed from `emptyResource`:
+
+```haskell
+resource :: AppResource
+resource =
+  emptyResource
+    { index   = Just index
+    , store   = Just store
+    , show    = Just showBook
+    , update  = Just update
+    , destroy = Just destroy
+    }
+```
+
+Just like `Route::apiResource`, Ask wires `GET /books`, `POST /books`, `GET /books/:id`, `PUT /books/:id`, `PATCH /books/:id`, and `DELETE /books/:id`. Leaving any field as `Nothing` omits that route entirely, causing unmatched verbs to return `405 Method Not Allowed` with an accurate `Allow` header.
+
+### Form Requests and Applicative Validation
+
+In Laravel, a Form Request validates incoming payloads with pipe-delimited rule strings and automatically returns a `422 Unprocessable Entity` JSON response listing every failed attribute:
+
+```php
+public function rules(): array
+{
+    return [
+        'title' => ['required', 'string', 'min:2', 'max:140'],
+        'isbn'  => ['required', 'string', 'min:10', 'max:20'],
+    ];
+}
+```
+
+In Ask, validation rules are strongly typed Haskell values composed inside an `Applicative` `Validation ValidationErrors a` expression. Because `Validation` uses `Applicative` instead of short-circuiting like `Either`, Ask checks every field in a single pass and aggregates all errors into the same field-keyed JSON response:
+
+```haskell
+validateCreateBook :: CreateBookInput -> Validation ValidationErrors CreateBookInput
+validateCreateBook input =
+  CreateBookInput
+    <$> field "title" [notBlank, lengthBetween 2 140] input.title
+    <*> field "isbn"  [notBlank, lengthBetween 10 20] input.isbn
+```
+
+Inside your controller, a single call to `validatedJsonBody validateCreateBook req` decodes the JSON body, runs the validator, and aborts with HTTP `422` if any rule fails:
+
+```haskell
+store :: AppHandler
+store req = do
+  input <- validatedJsonBody validateCreateBook req
+  svc   <- resolve @BookService
+  book  <- liftIO (svc.create input)
+  created book
+```
+
+### Eloquent vs. Immutable Domain Records and Query Builder
+
+The most deliberate philosophical departure from Laravel is data persistence. Laravel pairs its SQL Query Builder (`DB::table(...)`) with Eloquent, an Active Record ORM where models carry database connections, lazy-load relationships on property access, and mutate in place (`$book->title = '...'; $book->save();`).
+
+Ask intentionally avoids Active Record models. In Haskell, hidden database queries during property access violate referential transparency and are the classic source of N+1 query bugs in production APIs. Instead, Ask separates data from persistence cleanly:
+
+- **Domain records (`Domain/Book.hs`)** are pure, immutable data types deriving `Generic`, `ToJSON`, and `FromJSON`, plus a `FromSqlRow` instance to decode database rows explicitly.
+- **Query Builder (`Ask.Db.QueryBuilder`)** plays the role of `DB::table(...)`, letting you chain filters, sorting, pagination, inserts, updates, and deletes with `&` while automatically emitting `?` for SQLite and `$1, $2` for PostgreSQL.
+- **Repository Handles (`Repositories/BookRepository.hs`)** encapsulate all SQL queries behind a plain record of functions so controllers and services never build SQL directly.
+
+```haskell
+listPublished :: DbHandle -> PageRequest -> IO (Paginated Book)
+listPublished db pageReq =
+  withDbConnection db $ \conn ->
+    fromTable "books"
+      & selectCols ["id", "title", "isbn", "published", "created_at"]
+      & whereEq "published" True
+      & orderByCol "id" Desc
+      & runPaginate conn pageReq
+```
+
+Calling `runPaginate` returns a `Paginated Book` value whose JSON serialization mirrors Laravel's pagination response (`data` array alongside `meta.current_page`, `meta.per_page`, `meta.total`, `meta.last_page`, `meta.has_next`, and `meta.has_prev`).
+
+### Migrations Without Schema Builder Leakage
+
+In Laravel, migrations are PHP classes invoking `Schema::create('books', function (Blueprint $table) { ... })`. In Ask, migrations are plain `.sql` files stored in `migrations/` using `-- +ask Up` and `-- +ask Down` markers:
+
+```sql
+-- +ask Up
+CREATE TABLE books (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  isbn TEXT NOT NULL UNIQUE,
+  published INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- +ask Down
+DROP TABLE IF EXISTS books;
+```
+
+Writing standard SQL DDL eliminates the abstraction gap whenever you need PostgreSQL partial indexes, `CHECK` constraints, `JSONB` GIN indexes, generated columns, or custom triggers. Ask automatically tracks applied filenames inside `ask_migrations` and uses `pg_advisory_xact_lock` on PostgreSQL so simultaneous deployments across multiple replicas never race.
+
+### Artisan CLI and `.cabal` Synchronization
+
+Laravel's `php artisan` commands map closely to `ask`:
+
+- `ask new books-api --dialect postgres` scaffolds a complete project (comparable to `laravel new`).
+- `ask make:resource Book` generates `Domain/Book.hs`, `Repositories/BookRepository.hs`, `Services/BookService.hs`, `Controllers/BookController.hs`, and a timestamped SQL migration, then auto-wires `AppServiceProvider.hs`, `Routes/Api.hs`, and your `.cabal` file.
+- `ask routes` compiles your `Router` without booting Warp or opening the database and prints every registered method, path, and middleware count (comparable to `php artisan route:list`).
+- `ask sync` scans `src/**/*.hs` and synchronizes your `.cabal` `exposed-modules` list automatically so you never hit missing-module build errors after adding a file.
+
+### Feature Testing and Mocking
+
+In Laravel, feature tests extend `TestCase`, use `RefreshDatabase`, and invoke `$this->postJson('/api/v1/books', [...])`. In Ask, you test your real `AskApp` using Hspec and `Network.Wai.Test`:
+
+1. Import `app` from `BooksApi.App` and override `dbOpener = Just sqliteInMemory` inside `withBootedAppWith`. Ask runs your migrations automatically against a fresh, isolated in-memory SQLite database.
+2. Dispatch HTTP requests directly against `booted.waiApp` in memory via `runSession` and `srequest` with zero TCP sockets or port conflicts.
+3. For isolated service unit tests, pass `mkInMemoryBookRepository` and `mkMemoryLogger` directly to `mkBookService`. You get complete behavioral verification with zero mocking frameworks.
+
+## What Ask Intentionally Leaves Out
+
+Because Ask is focused on high-throughput JSON and streaming HTTP APIs, several full-stack Laravel features are intentionally outside core scope in `0.1`:
+
+- **Server-side Blade templates and Vite asset bundling**: Ask targets API backends, microservices, and SPA/mobile backends. If you need HTML rendering, you can return `textResponse` or integrate Lucid/Blaze HTML into a custom `Response` helper cleanly.
+- **Built-in cookie sessions and CSRF tokens**: Ask focuses on stateless API authentication (`bearerAuthMiddleware` and `jwtAuthMiddleware`).
+- **Built-in queue daemon or mail transport**: Because Ask runs as a persistent multi-threaded Haskell binary, in-process background queues (`TBQueue` + `async`), caching (`STM`), and outbound HTTP clients are straightforward Handle patterns documented in the [Digging Deeper](/docs/caching) guides.
+
+<Callout variant="tip">
+  Ready to build your first Ask service? Follow [Installation](/docs/installation), walk through [Your First API](/docs/tutorial), and read [Handles & Domain Layer](/docs/handles) to see the full vertical slice in action.
+</Callout>
