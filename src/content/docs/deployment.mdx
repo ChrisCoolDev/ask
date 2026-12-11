@@ -7,7 +7,7 @@ import Callout from '../../components/Callout.astro';
 
 ## Introduction
 
-Deploying an Ask application to production is significantly simpler than deploying interpreted web stacks because GHC compiles your entire application, its dependencies, and the Warp HTTP server into a single native executable. There is no PHP-FPM pool to supervise, no interpreter warmup phase, and no `vendor/` directory of tens of thousands of files to synchronize across servers.
+Deploying an Ask application to production is significantly simpler than deploying interpreted web stacks because GHC compiles your entire application, its dependencies, and the Warp HTTP server into a single native executable. There is no external application worker pool to supervise, no interpreter warmup phase, and no giant runtime dependency tree to synchronize across servers.
 
 Even so, achieving predictable p99 latencies, safe zero-downtime rolling restarts, and strong security posture requires tuning a small set of compiler flags, GHC runtime parameters, environment variables, and reverse proxy settings. This guide covers every production step from building the release binary to running under Docker or `systemd`.
 

@@ -38,7 +38,7 @@ When installing `ask-db-postgres`, the C client library `libpq` and `pkg-config`
 
 **Release Date:** December 9, 2026
 
-Ask `0.1.0.0` is the initial public release of the Ask web framework on Hackage. It delivers a complete, production-ready Haskell web stack spanning eight modular packages (`ask`, `ask-core`, `ask-validation`, `ask-http`, `ask-db`, `ask-db-sqlite`, `ask-db-postgres`, and `ask-cli`) designed around Laravel's developer ergonomics and idiomatic Haskell's `ReaderT` plus Handle architecture.
+Ask `0.1.0.0` is the initial public release of the Ask web framework on Hackage. It delivers a complete, production-ready Haskell web stack spanning eight modular packages (`ask`, `ask-core`, `ask-validation`, `ask-http`, `ask-db`, `ask-db-sqlite`, `ask-db-postgres`, and `ask-cli`) built around clean project conventions and idiomatic Haskell's `ReaderT` plus Handle architecture.
 
 ### Declarative Application Builder (`Ask.Application`)
 
@@ -85,7 +85,7 @@ Ask separates SQL abstractions from concrete database drivers:
 - **PostgreSQL driver (`ask-db-postgres`)**: Pools `postgresql-libpq` connections via `resource-pool` (default 16 connections) with OID-aware encoding and decoding for integers, floats, `Scientific` numerics, booleans, `bytea`, timestamps, UUIDs, and `json`/`jsonb`.
 - **SQL Migrations (`Ask.Db.Migration`)**: Parses versioned `.sql` files with `-- +ask Up` and `-- +ask Down` markers, records applied versions in `ask_migrations`, serializes concurrent startup runs on PostgreSQL via `pg_advisory_xact_lock`, and supports rollbacks via `rollbackLastMigration`.
 
-### Artisan-Style CLI (`ask-cli`)
+### Command-Line Interface (`ask-cli`)
 
 `ask-cli` ships the standalone `ask` executable supporting `new`, `make:resource`, `make:controller`, `make:service`, `make:repository`, `make:migration`, `dev`, `serve`, `build`, `routes`, `sync`, `--version`, and `help`. `ask make:resource` scaffolds an entire five-file vertical slice and wires imports, service provider registrations, routes, and `.cabal` `exposed-modules` automatically.
 

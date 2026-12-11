@@ -7,7 +7,7 @@ import Callout from '../../components/Callout.astro';
 
 ## Introduction
 
-`ask` (`ask-cli`) is Ask's Artisan-inspired command-line tool. Haskell projects historically require a lot of manual ceremony whenever you add a new feature: creating five separate modules across directories, wiring imports and dependency injection, updating route registrations, and keeping every module listed under `exposed-modules:` in your `.cabal` file.
+`ask` (`ask-cli`) is Ask's official command-line tool. Haskell projects historically require a lot of manual ceremony whenever you add a new feature: creating five separate modules across directories, wiring imports and dependency injection, updating route registrations, and keeping every module listed under `exposed-modules:` in your `.cabal` file.
 
 `ask-cli` automates all of that repetitive plumbing while keeping every generated file plain, idiomatic, human-editable Haskell with zero hidden code generation at compile time.
 
@@ -120,7 +120,7 @@ Synchronizes `*.cabal` and runs your application binary (`cabal run`, or `cabal 
 
 ### `ask routes`
 
-Ask's equivalent of `php artisan route:list`. Runs `ask sync` and invokes your application executable with `--routes`. Because `runApp` intercepts `--routes` before loading `.env`, opening database connections, or starting Warp, `ask routes` prints a clean, sorted table of every compiled HTTP method, URL path, and middleware count even when your database is offline:
+Runs `ask sync` and invokes your application executable with `--routes`. Because `runApp` intercepts `--routes` before loading `.env`, opening database connections, or starting Warp, `ask routes` prints a clean, sorted table of every compiled HTTP method, URL path, and middleware count even when your database is offline:
 
 ```text
 METHOD   PATH                 MIDDLEWARES

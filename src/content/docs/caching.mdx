@@ -7,7 +7,7 @@ import Callout from '../../components/Callout.astro';
 
 ## Introduction
 
-Some database queries or external API calls are expensive to compute repeatedly yet change infrequently, such as public catalog listings, feature flags, pricing tables, or user permission snapshots. Because Ask runs on a persistent multi-threaded GHC process rather than a tear-down-per-request PHP worker, an in-process **Software Transactional Memory (STM)** cache gives you sub-microsecond read latency with zero network hops.
+Some database queries or external API calls are expensive to compute repeatedly yet change infrequently, such as public catalog listings, feature flags, pricing tables, or user permission snapshots. Because Ask runs as a persistent multi-threaded GHC process rather than tearing down state after every request, an in-process **Software Transactional Memory (STM)** cache gives you sub-microsecond read latency with zero network hops.
 
 Following Ask's Handle pattern, you can define a clean `CacheHandle` interface backed by STM (`Control.Concurrent.STM`) for single-node speed (or later swap in a Redis-backed constructor for multi-replica clusters) without changing a single line of your services or controllers.
 

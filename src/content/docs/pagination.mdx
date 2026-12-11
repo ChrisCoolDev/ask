@@ -93,7 +93,7 @@ withDbTransaction db $ \conn ->
 
 ## JSON Response Envelope (`Paginated` and `PageMeta`)
 
-`Paginated a` serializes to a clean, Laravel-inspired JSON envelope with `snake_case` metadata keys:
+`Paginated a` serializes to a clean, predictable JSON envelope with `snake_case` metadata keys:
 
 ```json
 {

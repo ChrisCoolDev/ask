@@ -9,7 +9,7 @@ import Callout from '../../components/Callout.astro';
 
 Service providers are the central organizing mechanism for bootstrapping an Ask application. Rather than dumping every repository constructor, external API client, JWT configuration loader, and route group into a single monolithic `App.hs` file, Ask lets you encapsulate each vertical domain or infrastructure concern inside a clean `ServiceProvider` module.
 
-If you have used Laravel's `AppServiceProvider` and custom service providers, Ask's model will feel immediately familiar: every provider contributes dependency bindings to the `Container` and, optionally, scoped HTTP routes to the `Router`.
+Each provider is a self-contained unit that contributes dependency bindings to the `Container` and, optionally, scoped HTTP routes to the `Router`.
 
 ## The Default `AppServiceProvider`
 

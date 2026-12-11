@@ -9,7 +9,7 @@ import Callout from '../../components/Callout.astro';
 
 One of Haskell's standout strengths for web backends is its lightweight concurrency runtime. When Warp serves an Ask application, every incoming HTTP request runs on its own GHC green thread (starting at roughly 1 to 2 KiB of stack memory and multiplexed across all CPU cores by GHC's M:N scheduler).
 
-Unlike single-threaded event loops where CPU-heavy serialization blocks sibling connections, or per-request PHP-FPM workers that cannot share in-memory state across requests, an Ask process can execute concurrent I/O fan-outs, share lock-free transactional memory (`STM`), enforce backpressure with bounded channels, and supervise long-running background tasks inside the exact same binary.
+Unlike single-threaded event loops where CPU-heavy serialization blocks sibling connections, or stateless per-request worker processes that cannot share memory across requests, an Ask binary can execute concurrent I/O fan-outs, share lock-free transactional memory (`STM`), enforce backpressure with bounded channels, and supervise long-running background tasks inside the exact same process.
 
 ## Lifting Concurrency into `AskM` with `MonadUnliftIO`
 

@@ -125,7 +125,7 @@ let anonymizedReq = deleteAttribute @JwtClaims req
 
 ## Context-Aware Structured Logging Helper
 
-A practical pattern inspired by Laravel's `Context::add(...)` is defining a small request-logging helper that automatically merges `RequestId`, `TenantContext`, and `JwtClaims.subject` into every structured log entry emitted during a request:
+A practical pattern for consistent observability is defining a small request-logging helper that automatically merges `RequestId`, `TenantContext`, and `JwtClaims.subject` into every structured log entry emitted during a request:
 
 ```haskell
 module MyApi.Http.Log (logReqInfo, logReqWarn, logReqError) where

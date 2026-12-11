@@ -7,7 +7,7 @@ import Callout from '../../components/Callout.astro';
 
 ## Introduction
 
-In Laravel, API Resources transform internal models into clean JSON payloads. In Ask, JSON serialization is powered by Haskell's `aeson` library (`Data.Aeson`) paired with `GHC.Generics` and Ask's zero-copy `StreamBuilder` response pipeline.
+Transforming internal domain records into clean, predictable JSON payloads is at the heart of every HTTP API. In Ask, JSON serialization is powered by Haskell's `aeson` library (`Data.Aeson`) paired with `GHC.Generics` and Ask's zero-copy `StreamBuilder` response pipeline.
 
 Because `jsonResponse` (used by `ok`, `created`, and `json`) calls `Aeson.toEncoding`, designing your `ToJSON` and `FromJSON` instances thoughtfully gives you both rock-solid API contracts and top-tier Warp throughput.
 

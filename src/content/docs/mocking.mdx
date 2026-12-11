@@ -9,7 +9,7 @@ import Callout from '../../components/Callout.astro';
 
 Testing complex business workflows requires isolating the unit under test from slow, flaky, or side-effecting collaborators such as payment processors, email gateways, webhook targets, system clocks, or relational databases.
 
-In PHP and Java, isolating collaborators requires runtime reflection proxies, mocking libraries, and brittle method-call expectations. In Ask, every repository, service, logger, cache, and outbound HTTP client is a **Handle**: a plain, immutable Haskell record whose fields are functions.
+In traditional object-oriented frameworks, isolating collaborators often requires runtime reflection proxies, mocking libraries, and brittle method-call expectations. In Ask, every repository, service, logger, cache, and outbound HTTP client is a **Handle**: a plain, immutable Haskell record whose fields are functions.
 
 Writing a fake, stub, spy, or fault-injecting double requires zero external libraries. You simply construct another value of the same record type backed by pure functions or a local `IORef`.
 
